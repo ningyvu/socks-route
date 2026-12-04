@@ -26,7 +26,7 @@ docker run -d --init --name socks-route --restart unless-stopped --network host 
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
   --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
-  ghcr.io/ningyvu/socks-route:v0.3.1
+  ghcr.io/ningyvu/socks-route:v0.3.2
 
 docker logs socks-route
 curl --proxy socks5h://127.0.0.1:10808 https://example.com/
@@ -107,6 +107,28 @@ address = "198.51.100.20:1080"
 - **“走了 v6 落地”不等于“目标连接是 IPv6”**。程序能选择落地，目标域名实际用 IPv4 还是 IPv6，由落地 SOCKS5 的解析和拨号策略决定。如果 v6 落地仍会用它自己的 IPv4 连目标，它报 CONNECT 成功后，中转不会换路。想强制两台落地分别用 IPv6 和 IPv4，需要在落地端配置。
 - 只判断 SOCKS5 CONNECT 是否成功，不探测 TLS/HTTP、不按吞吐自动择优，已建立连接不迁移。只实现 TCP CONNECT，不实现 UDP ASSOCIATE 和 BIND。
 
+## Xray SOCKS 落地提前回成功
+
+如果 SOCKS5 落地用的是 Xray，它可能先回 CONNECT 成功，再连接目标。目标连接失败后，下游 curl 可能只看到 TLS 握手断开。可以在**中转机**的现有 `[v6]` 小节增设：
+
+```toml
+[v6]
+# 保留当前 address、username 和 password
+connect_grace_ms = 1500
+```
+
+在收到上游 SOCKS 成功后，中转最多观察这段时间。如果上游先关闭或重置，才切到另一台落地，成功后按域名和端口缓存。若收到实际数据，会立即继续转发，不消耗该数据。若窗口内一直没有数据也没有断开，按原逻辑放行。这个窗口独立于 SOCKS 握手超时，默认 `0`（关闭），允许 `0–10000` 毫秒。命中正常 v4 路线且 v4 未启用此功能时不等待。
+
+Xray 落地的 SOCKS 入站建议关闭嗅探，避免它等客户端的首个数据包才拨号。观察窗口不是连通性证明，断开晚于窗口或必须等应用数据才暴露的错误不会触发本次回退。为避免重复应用请求，程序不会重放任何客户端数据。窗口只影响建连，不能通过增大窗口提高转发吞吐。
+
+已知某个域名只能走 v4，可以直接指定，首次连接也不用等。把下面一行放在 `config.toml` 顶层，也就是首个 `[v6]` 或 `[v4]` 之前。精确匹配，不含端口、不匹配子域名、不产生额外 DNS 查询。
+
+```toml
+force_v4_domains = ["api4.ipify.org"]
+```
+
+命令行模式的等效变量是 `V6_CONNECT_GRACE_MS`、`V4_CONNECT_GRACE_MS` 和 `FORCE_V4_DOMAINS`（逗号分隔）。
+
 ## 参数
 
 | TOML 键 | 环境变量（命令行模式） | 默认值 | 说明 |
@@ -134,7 +156,7 @@ docker compose logs socks-route
 
 ```bash
 cargo build --release --locked
-python3 tests/check.py ./target/release/socks-route --config --bench
+python3 tests/check.py ./target/release/socks-route --config --dns --early-close --bench
 ```
 
 原始压测版本使用 Rust 1.85.1 / Tokio 1.43.1。测试在本机启动两个模拟落地，不访问公网。覆盖原样传域名、IPv6 首路超时、IPv4 认证回退、命中和过期、端口隔离、IPv4/IPv6 字面量、失败码、TCP 半关闭和并发连接。吞吐对照是同一个本地模拟 SOCKS5、TCP 单流、每轮 128 MiB。一次发布版测试中，转发前后建连到首字节 p50 从 0.408 ms 到 0.489 ms，p95 从 0.618 ms 到 0.762 ms。单流吞吐中位数从 23.34 Gbit/s 到 15.48 Gbit/s。它只能说明本机增加一层转发的开销，不代表你 VPS 的实测性能。转发循环没有 DNS、选路、缓存访问或逐包日志。转发缓冲区为每个方向 32 KiB，建立后的 4096 个并发连接若都在转发，用户态转发缓冲区约 256 MiB，另有连接状态与内核缓冲开销。

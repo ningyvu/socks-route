@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::{
-    collections::hash_map::RandomState,
+    collections::{hash_map::RandomState, HashSet},
     env,
     error::Error,
     fs,
@@ -111,6 +111,18 @@ fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
 }
 
+fn valid_hostname(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 impl Endpoint {
     fn parse(addr: &str, label: &str) -> Result<Self, AnyError> {
         let invalid = || -> AnyError {
@@ -127,14 +139,7 @@ impl Endpoint {
         }
         let (host, port) = addr.rsplit_once(':').ok_or_else(invalid)?;
         let labels = host.strip_suffix('.').unwrap_or(host);
-        if labels.len() > 253
-            || !labels.split('.').all(|part| {
-                (1..=63).contains(&part.len())
-                    && !part.starts_with('-')
-                    && !part.ends_with('-')
-                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
+        if !valid_hostname(labels) {
             return Err(invalid());
         }
         let port = port
@@ -275,6 +280,7 @@ impl Endpoint {
 struct Upstream {
     endpoint: Endpoint,
     auth: Option<Vec<u8>>,
+    connect_grace: Duration,
 }
 type AnyError = Box<dyn Error + Send + Sync>;
 impl Upstream {
@@ -291,6 +297,7 @@ impl Upstream {
             read(&format!("{prefix}_USER"))?,
             read(&format!("{prefix}_PASS"))?,
             prefix,
+            value(&format!("{prefix}_CONNECT_GRACE_MS"), 0, 0, 10_000)?,
         )
     }
 
@@ -299,6 +306,7 @@ impl Upstream {
         user: Option<String>,
         pass: Option<String>,
         label: &str,
+        connect_grace_ms: u64,
     ) -> Result<Self, AnyError> {
         let auth = match (user, pass) {
             (None, None) => None,
@@ -319,6 +327,12 @@ impl Upstream {
         Ok(Self {
             endpoint: Endpoint::parse(addr, label)?,
             auth,
+            connect_grace: Duration::from_millis(check(
+                connect_grace_ms,
+                0,
+                10_000,
+                &format!("[{label}].connect_grace_ms"),
+            )?),
         })
     }
 }
@@ -330,6 +344,7 @@ struct Config {
     client_timeout: Duration,
     dns_refresh: Duration,
     cache: Cache,
+    force_v4_domains: HashSet<Box<[u8]>>,
 }
 
 fn invalid() -> io::Error {
@@ -440,6 +455,35 @@ async fn dial(up: &Upstream, req: &[u8]) -> Result<Connected, AttemptError> {
     })
 }
 
+// Check only for a failure already visible on the SOCKS stream. A quiet
+// socket is common for client-first protocols and does not prove reachability.
+async fn detect_early_close(remote: &Connected, grace: Duration) -> bool {
+    if grace.is_zero() {
+        return false;
+    }
+    let mut byte = [0; 1];
+    matches!(
+        timeout(grace, remote.socket.peek(&mut byte)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+fn parse_forced_v4(names: Vec<String>) -> Result<HashSet<Box<[u8]>>, AnyError> {
+    names
+        .into_iter()
+        .map(|name| {
+            let name = name.strip_suffix('.').unwrap_or(&name);
+            if !valid_hostname(name) {
+                return Err(
+                    "force_v4_domains must contain exact DNS names without ports or wildcards"
+                        .into(),
+                );
+            }
+            Ok(name.to_ascii_lowercase().into_bytes().into_boxed_slice())
+        })
+        .collect()
+}
+
 async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
     client.set_nodelay(true)?;
     let mut req = [0; 262];
@@ -459,10 +503,19 @@ async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
         &key_buf[..0]
     };
 
-    let cached = if hostname { cfg.cache.get(key) } else { None };
-    let first = cached.unwrap_or(if req[3] == 1 { V4 } else { V6 });
-    // IP literals have a fixed family. Only a domain can be resolved on the other route.
-    let tries = if hostname { 2 } else { 1 };
+    let forced_v4 = hostname && !cfg.force_v4_domains.is_empty() && {
+        let host = &key[..key.len() - 2];
+        cfg.force_v4_domains
+            .contains(host.strip_suffix(b".").unwrap_or(host))
+    };
+    let cached = if hostname && !forced_v4 {
+        cfg.cache.get(key)
+    } else {
+        None
+    };
+    let first = cached.unwrap_or(if req[3] == 1 || forced_v4 { V4 } else { V6 });
+    // IP literals have a fixed family. A forced-v4 domain only tries that exit.
+    let tries = if hostname && !forced_v4 { 2 } else { 1 };
     let mut connected = None;
     let mut rep = 1;
     for i in 0..tries {
@@ -474,7 +527,10 @@ async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
         };
         match timeout(budget, dial(&cfg.routes[route], &req[..len])).await {
             Ok(Ok(conn)) => {
-                if hostname && cached != Some(route) {
+                if detect_early_close(&conn, cfg.routes[route].connect_grace).await {
+                    continue;
+                }
+                if hostname && !forced_v4 && cached != Some(route) {
                     cfg.cache.put(key, route);
                 }
                 connected = Some(conn);
@@ -572,6 +628,7 @@ struct FileRoute {
     address: String,
     username: Option<String>,
     password: Option<String>,
+    connect_grace_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -583,6 +640,7 @@ struct FileConfig {
     client_timeout_ms: Option<u64>,
     route_ttl_secs: Option<u64>,
     upstream_dns_refresh_secs: Option<u64>,
+    force_v4_domains: Option<Vec<String>>,
     max_connections: Option<usize>,
     workers: Option<usize>,
     v6: FileRoute,
@@ -620,9 +678,22 @@ fn from_file(path: &str) -> Result<(Config, usize, usize), AnyError> {
             .listen
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 10808))),
         routes: [
-            Upstream::configured(&v6.address, v6.username, v6.password, "v6")?,
-            Upstream::configured(&v4.address, v4.username, v4.password, "v4")?,
+            Upstream::configured(
+                &v6.address,
+                v6.username,
+                v6.password,
+                "v6",
+                v6.connect_grace_ms.unwrap_or(0),
+            )?,
+            Upstream::configured(
+                &v4.address,
+                v4.username,
+                v4.password,
+                "v4",
+                v4.connect_grace_ms.unwrap_or(0),
+            )?,
         ],
+        force_v4_domains: parse_forced_v4(raw.force_v4_domains.unwrap_or_default())?,
         primary: Duration::from_millis(check(
             raw.first_timeout_ms.unwrap_or(800),
             1,
@@ -676,6 +747,14 @@ fn from_cli(args: &[String]) -> Result<(Config, usize, usize), AnyError> {
             Upstream::new(&args[0], "V6")?,
             Upstream::new(&args[1], "V4")?,
         ],
+        force_v4_domains: parse_forced_v4(match env::var("FORCE_V4_DOMAINS") {
+            Ok(value) if !value.trim().is_empty() => value
+                .split(',')
+                .map(|name| name.trim().to_owned())
+                .collect(),
+            Ok(_) | Err(env::VarError::NotPresent) => Vec::new(),
+            Err(e) => return Err(e.into()),
+        })?,
         primary: Duration::from_millis(value("FIRST_TIMEOUT_MS", 800, 1, 60_000)?),
         backup: Duration::from_millis(value("FINAL_TIMEOUT_MS", 4000, 1, 60_000)?),
         client_timeout: Duration::from_millis(value("CLIENT_TIMEOUT_MS", 3000, 1, 60_000)?),

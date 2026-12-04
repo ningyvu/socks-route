@@ -66,6 +66,24 @@ class Handler(socketserver.BaseRequestHandler):
                 s.sendall(b"\x05\x04" + OK[2:])
                 return
             s.sendall(OK)
+            if server.name == b"v6" and (
+                addr == b"optimistic-close.test" or (addr == b"flip.test" and server.close_flip)
+            ):
+                # Xray can return SOCKS success, spend time retrying a failed dial,
+                # then close without ever forwarding payload.
+                time.sleep(1.0 if addr == b"optimistic-close.test" else 0.025)
+                s.shutdown(socket.SHUT_WR)
+                s.settimeout(0.5)
+                try:
+                    if data := s.recv(65536):
+                        server.early_payload.append(data)
+                except (TimeoutError, ConnectionResetError):
+                    pass
+                return
+            if addr == b"client-first.test":
+                data = read(s, 5)
+                s.sendall(data.upper())
+                return
             if addr == b"bulk.test":
                 for _ in range(BULK_BYTES // len(CHUNK)):
                     s.sendall(CHUNK)
@@ -88,6 +106,7 @@ class Upstream(socketserver.ThreadingTCPServer):
         super().__init__((bind, 0), Handler)
         self.name, self.auth = name, auth
         self.calls, self.reject_v4 = [], False
+        self.close_flip, self.early_payload = False, []
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
@@ -165,6 +184,41 @@ def checks(proxy, v6, v4):
           "IP literals, auth, errors, half-close and concurrent TCP", flush=True)
 
 
+def check_early_close(proxy, v6, v4):
+    s, rep = request(proxy, name=b"optimistic-close.test")
+    with s:
+        assert rep == 0 and read(s, 2) == b"v4"
+        s.sendall(b"client-data")
+        assert read(s, 11) == b"client-data"
+    before = len(v6.calls)
+    probe(proxy, b"v4", name=b"OPTIMISTIC-CLOSE.TEST")
+    assert len(v6.calls) == before, "early failure was not cached as v4"
+    assert not v6.early_payload, "client payload reached a rejected upstream"
+    assert sum(name == b"optimistic-close.test" for _, name, _ in v4.calls) == 1
+
+    # A previously cached v6 route must still be checked on new TCP sessions.
+    probe(proxy, b"v6", name=b"flip.test")
+    v6.close_flip = True
+    probe(proxy, b"v4", name=b"flip.test")
+    before = len(v6.calls)
+    probe(proxy, b"v4", name=b"flip.test")
+    assert len(v6.calls) == before
+
+    # A quiet TCP connection is not failure, and data is not consumed by peek.
+    s, rep = request(proxy, name=b"client-first.test")
+    with s:
+        assert rep == 0
+        s.sendall(b"hello")
+        assert read(s, 5) == b"HELLO"
+    assert not any(name == b"client-first.test" for _, name, _ in v4.calls)
+    before = len(v6.calls)
+    probe(proxy, b"v4", name=b"API4.IPIFY.ORG.")
+    assert len(v6.calls) == before, "forced-v4 domain tried v6"
+    probe(proxy, b"v6", name=b"other.api4.ipify.org")
+    print("PASS: staged SOCKS success then EOF, cached failover, no payload replay, "
+          "silent client-first protocol and exact v4 override", flush=True)
+
+
 def bench(proxy, direct):
     times = [[], []]
     pairs = [(direct, b"v6"), (proxy, b"v6")]
@@ -197,6 +251,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--early-close", action="store_true", help="exercise optional Xray early-close handling")
     parser.add_argument("--dns", action="store_true", help="use localhost as an upstream hostname")
     parser.add_argument("--config", action="store_true", help="start using a generated TOML file")
     args = parser.parse_args()
@@ -209,8 +264,11 @@ def main():
     with tempfile.TemporaryDirectory() as tmp, Upstream(b"v6", bind=bind) as v6, Upstream(b"v4", AUTH, bind=bind) as v4:
         route_env = {**os.environ, "V4_USER": "tester", "V4_PASS": "secret",
                      "FIRST_TIMEOUT_MS": "300", "ROUTE_TTL_SECS": "1"}
-        for name in ("V6_USER", "V6_PASS"):
+        for name in ("V6_USER", "V6_PASS", "V6_CONNECT_GRACE_MS", "V4_CONNECT_GRACE_MS", "FORCE_V4_DOMAINS"):
             route_env.pop(name, None)
+        if args.early_close:
+            route_env["V6_CONNECT_GRACE_MS"] = "1450"
+            route_env["FORCE_V4_DOMAINS"] = "api4.ipify.org"
         v6_endpoint = f"127.0.0.1:{v6.server_address[1]}"
         v4_endpoint = f"127.0.0.1:{v4.server_address[1]}"
         if args.dns:
@@ -221,8 +279,10 @@ def main():
             file = Path(tmp) / "settings.toml"
             file.write_text(
                 'listen = "127.0.0.1:0"\nfirst_timeout_ms = 300\nroute_ttl_secs = 1\n'
-                f'[v6]\naddress = "{v6_endpoint}"\n'
-                f'[v4]\naddress = "{v4_endpoint}"\nusername = "tester"\npassword = "secret"\n',
+                + ('force_v4_domains = ["api4.ipify.org"]\n' if args.early_close else '')
+                + f'[v6]\naddress = "{v6_endpoint}"\n'
+                + ('connect_grace_ms = 1450\n' if args.early_close else '')
+                + f'[v4]\naddress = "{v4_endpoint}"\nusername = "tester"\npassword = "secret"\n',
                 encoding="utf-8",
             )
             route_env["V4_USER"] = "ignored-in-file-mode"
@@ -241,6 +301,8 @@ def main():
                     assert line, "socks-route exited before opening a listener"
                     proxy = ("127.0.0.1", int(line.strip().rsplit(":", 1)[1]))
                     checks(proxy, v6, v4)
+                    if args.early_close:
+                        check_early_close(proxy, v6, v4)
                     if args.bench:
                         bench(proxy, v6.server_address[:2])
                 finally:

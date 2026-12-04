@@ -26,7 +26,7 @@ docker run -d --init --name socks-route --restart unless-stopped --network host 
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
   --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
-  ghcr.io/ningyvu/socks-route:v0.4.2
+  ghcr.io/ningyvu/socks-route:v0.4.3
 
 docker logs socks-route
 curl --proxy socks5h://127.0.0.1:10808 https://example.com/
@@ -134,6 +134,16 @@ force_v4_domains = ["api4.ipify.org"]
 ```
 
 命令行模式的等效变量是 `V6_CONNECT_GRACE_MS`、`V4_CONNECT_GRACE_MS` 和 `FORCE_V4_DOMAINS`（逗号分隔）。
+
+## 访问日志
+
+在 `config.toml` 顶层（放在 `[v6]` 和 `[v4]` 前）加 `access_log = true` 并重启。命令行模式设 `ACCESS_LOG=true`。默认关闭。
+
+```text
+2026-12-04T07:00:00Z access target="api.ipify.org" port=443 route=v4 upstream=198.51.100.20:1080
+```
+
+时间为 UTC。每条客户端连接记录一行，包含目标域名或 IP、目标端口、最终使用的 v4/v6 路线和实际连接的落地 IP。竞速落选的路线不记录。日志是选路记录，不代表应用请求成功。不会记录 SOCKS 账号密码或数据内容。Docker 用 `docker logs -f socks-route` 查看。日志后台写入标准错误，队列写满时会报告跳过的条数，不阻塞代理连接。
 
 ## 参数
 

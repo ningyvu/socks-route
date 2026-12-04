@@ -1,4 +1,5 @@
 listen = "127.0.0.1:10808"
+access_log = false
 first_timeout_ms = 800
 fallback_delay_ms = 250
 final_timeout_ms = 4000

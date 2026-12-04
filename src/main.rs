@@ -5,17 +5,21 @@ use std::{
     error::Error,
     fs,
     hash::{BuildHasher, Hash, Hasher},
-    io,
-    net::SocketAddr,
+    io::{self, Write},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
+    thread,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{self as aio, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{lookup_host, TcpListener, TcpStream},
-    sync::{oneshot, Semaphore},
+    sync::{mpsc, oneshot, Semaphore},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -378,8 +382,81 @@ impl Upstream {
         })
     }
 }
+struct AccessRecord {
+    time: jiff::Timestamp,
+    target: String,
+    port: u16,
+    route: &'static str,
+    peer: Option<SocketAddr>,
+}
+
+struct AccessLog {
+    sender: mpsc::Sender<AccessRecord>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl AccessLog {
+    fn start(enabled: bool) -> io::Result<Option<Self>> {
+        if !enabled {
+            return Ok(None);
+        }
+        let (sender, mut receiver) = mpsc::channel::<AccessRecord>(1024);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let worker_dropped = Arc::clone(&dropped);
+        thread::Builder::new()
+            .name("socks-route-access-log".to_string())
+            .spawn(move || {
+                let stderr = io::stderr();
+                while let Some(entry) = receiver.blocking_recv() {
+                    let mut out = stderr.lock();
+                    let skipped = worker_dropped.swap(0, Ordering::Relaxed);
+                    if skipped != 0 {
+                        let _ = writeln!(out, "socks-route access-log: dropped={skipped}");
+                    }
+                    let peer = entry
+                        .peer
+                        .map_or_else(|| "-".to_owned(), |addr| addr.to_string());
+                    if writeln!(
+                        out,
+                        "{} access target={:?} port={} route={} upstream={}",
+                        entry.time, entry.target, entry.port, entry.route, peer,
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Some(Self { sender, dropped }))
+    }
+
+    fn record(&self, req: &[u8], route: usize, peer: Option<SocketAddr>) {
+        let port = u16::from_be_bytes([req[req.len() - 2], req[req.len() - 1]]);
+        let target = match req[3] {
+            1 => Ipv4Addr::new(req[4], req[5], req[6], req[7]).to_string(),
+            3 => String::from_utf8_lossy(&req[5..req.len() - 2]).into_owned(),
+            4 => {
+                let addr: [u8; 16] = req[4..20].try_into().expect("validated IPv6 request");
+                Ipv6Addr::from(addr).to_string()
+            }
+            _ => return,
+        };
+        let record = AccessRecord {
+            time: jiff::Timestamp::now(),
+            target,
+            port,
+            route: if route == V6 { "v6" } else { "v4" },
+            peer,
+        };
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.sender.try_send(record) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Config {
     listen: SocketAddr,
+    access_log: Option<AccessLog>,
     routes: [Upstream; 2],
     primary: Duration,
     backup: Duration,
@@ -800,6 +877,9 @@ async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
     } else {
         (0, 0)
     };
+    if let Some(log) = &cfg.access_log {
+        log.record(&req[..len], route, remote.socket.peer_addr().ok());
+    }
     // Route feedback runs at most once. The forwarding loop does not wait for
     // traffic, spawn extra tasks, or repeatedly access the route cache.
     if two_routes && !cfg.cache.ttl.is_zero() {
@@ -908,6 +988,7 @@ struct FileRoute {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     listen: Option<SocketAddr>,
+    access_log: Option<bool>,
     first_timeout_ms: Option<u64>,
     final_timeout_ms: Option<u64>,
     fallback_delay_ms: Option<u64>,
@@ -951,6 +1032,7 @@ fn from_file(path: &str) -> Result<(Config, usize, usize), AnyError> {
         listen: raw
             .listen
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 10808))),
+        access_log: AccessLog::start(raw.access_log.unwrap_or(false))?,
         routes: [
             Upstream::configured(
                 &v6.address,
@@ -1023,6 +1105,11 @@ fn from_cli(args: &[String]) -> Result<(Config, usize, usize), AnyError> {
         .parse()?;
     let cfg = Config {
         listen,
+        access_log: AccessLog::start(match env::var("ACCESS_LOG").as_deref() {
+            Ok("true" | "1") => true,
+            Ok("false" | "0") | Err(env::VarError::NotPresent) => false,
+            _ => return Err("ACCESS_LOG must be true, false, 1 or 0".into()),
+        })?,
         routes: [
             Upstream::new(&args[0], "V6")?,
             Upstream::new(&args[1], "V4")?,

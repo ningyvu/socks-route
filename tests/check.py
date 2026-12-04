@@ -194,6 +194,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--dns", action="store_true", help="use localhost as an upstream hostname")
     parser.add_argument("--config", action="store_true", help="start using a generated TOML file")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, Upstream(b"v6") as v6, Upstream(b"v4", AUTH) as v4:
@@ -203,6 +204,9 @@ def main():
             route_env.pop(name, None)
         v6_endpoint = f"127.0.0.1:{v6.server_address[1]}"
         v4_endpoint = f"127.0.0.1:{v4.server_address[1]}"
+        if args.dns:
+            v6_endpoint = f"localhost:{v6.server_address[1]}"
+            v4_endpoint = f"localhost:{v4.server_address[1]}"
         command = [args.binary, v6_endpoint, v4_endpoint, "127.0.0.1:0"]
         if args.config:
             file = Path(tmp) / "settings.toml"
@@ -221,8 +225,10 @@ def main():
                 stderr=subprocess.PIPE, text=True,
             ) as proc:
                 try:
-                    line = proc.stderr.readline()
-                    assert line.startswith("socks-route listening on "), line + proc.stderr.read()
+                    while (line := proc.stderr.readline()):
+                        if line.startswith("socks-route listening on "):
+                            break
+                    assert line, "socks-route exited before opening a listener"
                     proxy = ("127.0.0.1", int(line.strip().rsplit(":", 1)[1]))
                     checks(proxy, v6, v4)
                     if args.bench:

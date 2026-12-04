@@ -12,8 +12,8 @@ use std::{
 };
 use tokio::{
     io::{self as aio, AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    net::{lookup_host, TcpListener, TcpStream},
+    sync::{oneshot, Semaphore},
     time::{sleep, timeout},
 };
 
@@ -81,8 +81,170 @@ impl Cache {
     }
 }
 
+enum Endpoint {
+    Ip(SocketAddr),
+    Dns {
+        host: String,
+        port: u16,
+        cache: Mutex<Resolved>,
+    },
+}
+
+#[derive(Default)]
+struct Resolved {
+    addresses: Arc<[SocketAddr]>,
+    preferred: Option<SocketAddr>,
+}
+
+impl Resolved {
+    fn refresh(&mut self, addresses: Vec<SocketAddr>) {
+        if addresses.is_empty() {
+            return;
+        }
+        self.preferred = self.preferred.filter(|a| addresses.contains(a));
+        self.addresses = addresses.into();
+    }
+}
+
+fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+}
+
+impl Endpoint {
+    fn parse(addr: &str, label: &str) -> Result<Self, AnyError> {
+        let invalid = || -> AnyError {
+            format!(
+                "[{label}].address must be hostname:port, IPv4:port or [IPv6]:port (port 1–65535)"
+            )
+            .into()
+        };
+        if let Ok(ip) = addr.parse::<SocketAddr>() {
+            if ip.port() == 0 || ip.ip().is_unspecified() {
+                return Err(invalid());
+            }
+            return Ok(Self::Ip(ip));
+        }
+        let (host, port) = addr.rsplit_once(':').ok_or_else(invalid)?;
+        let labels = host.strip_suffix('.').unwrap_or(host);
+        if labels.len() > 253
+            || !labels.split('.').all(|part| {
+                (1..=63).contains(&part.len())
+                    && !part.starts_with('-')
+                    && !part.ends_with('-')
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(invalid());
+        }
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|&port| port != 0)
+            .ok_or_else(invalid)?;
+        Ok(Self::Dns {
+            host: host.to_owned(),
+            port,
+            cache: Mutex::new(Resolved::default()),
+        })
+    }
+
+    async fn refresh_loop(
+        &self,
+        listen: SocketAddr,
+        refresh: Duration,
+        label: &str,
+        first: oneshot::Sender<()>,
+    ) {
+        let Self::Dns { host, port, cache } = self else {
+            return;
+        };
+        let mut first = Some(first);
+        let mut failed_before = false;
+        loop {
+            let mut addresses = Vec::new();
+            if let Ok(results) = lookup_host((host.as_str(), *port)).await {
+                for addr in results {
+                    if !addr.ip().is_unspecified()
+                        && !same_endpoint(addr, listen)
+                        && !addresses.contains(&addr)
+                    {
+                        addresses.push(addr);
+                        if addresses.len() == 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let failed = addresses.is_empty();
+            if failed {
+                if !failed_before {
+                    eprintln!("{label}: upstream DNS returned no usable address; retrying");
+                }
+            } else {
+                cache.lock().unwrap().refresh(addresses);
+                if failed_before {
+                    eprintln!("{label}: upstream DNS recovered");
+                }
+            }
+            failed_before = failed;
+            if let Some(first) = first.take() {
+                let _ = first.send(());
+            }
+            sleep(if failed {
+                refresh.min(Duration::from_secs(5))
+            } else {
+                refresh
+            })
+            .await;
+        }
+    }
+
+    async fn connect(&self) -> io::Result<TcpStream> {
+        let Self::Dns { cache, .. } = self else {
+            let Self::Ip(addr) = self else { unreachable!() };
+            return TcpStream::connect(*addr).await;
+        };
+        let (addresses, preferred) = {
+            let cache = cache.lock().unwrap();
+            (cache.addresses.clone(), cache.preferred)
+        };
+        let mut addresses = preferred
+            .into_iter()
+            .chain(
+                addresses
+                    .iter()
+                    .copied()
+                    .filter(|addr| Some(*addr) != preferred),
+            )
+            .peekable();
+        let mut error = io::Error::new(io::ErrorKind::NotFound, "no cached upstream address");
+        while let Some(addr) = addresses.next() {
+            let result = if addresses.peek().is_some() {
+                timeout(Duration::from_millis(250), TcpStream::connect(addr))
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            } else {
+                TcpStream::connect(addr).await
+            };
+            match result {
+                Ok(socket) => {
+                    if preferred != Some(addr) {
+                        let mut cache = cache.lock().unwrap();
+                        if cache.addresses.contains(&addr) {
+                            cache.preferred = Some(addr);
+                        }
+                    }
+                    return Ok(socket);
+                }
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
+    }
+}
+
 struct Upstream {
-    addr: SocketAddr,
+    endpoint: Endpoint,
     auth: Option<Vec<u8>>,
 }
 type AnyError = Box<dyn Error + Send + Sync>;
@@ -96,7 +258,7 @@ impl Upstream {
             }
         }
         Self::configured(
-            addr.parse()?,
+            addr,
             read(&format!("{prefix}_USER"))?,
             read(&format!("{prefix}_PASS"))?,
             prefix,
@@ -104,7 +266,7 @@ impl Upstream {
     }
 
     fn configured(
-        addr: SocketAddr,
+        addr: &str,
         user: Option<String>,
         pass: Option<String>,
         label: &str,
@@ -125,12 +287,10 @@ impl Upstream {
                 .into())
             }
         };
-        if addr.port() == 0 || addr.ip().is_unspecified() {
-            return Err(
-                format!("{label}: upstream must have a concrete IP and nonzero port").into(),
-            );
-        }
-        Ok(Self { addr, auth })
+        Ok(Self {
+            endpoint: Endpoint::parse(addr, label)?,
+            auth,
+        })
     }
 }
 struct Config {
@@ -139,6 +299,7 @@ struct Config {
     primary: Duration,
     backup: Duration,
     client_timeout: Duration,
+    dns_refresh: Duration,
     cache: Cache,
 }
 
@@ -217,7 +378,7 @@ impl From<io::Error> for AttemptError {
     }
 }
 async fn dial(up: &Upstream, req: &[u8]) -> Result<Connected, AttemptError> {
-    let mut socket = TcpStream::connect(up.addr).await?;
+    let mut socket = up.endpoint.connect().await?;
     socket.set_nodelay(true)?;
     let method = if up.auth.is_some() { 2 } else { 0 };
     socket.write_all(&[5, 1, method]).await?;
@@ -325,9 +486,34 @@ where
 
 async fn run(cfg: Config, max_connections: usize) -> io::Result<()> {
     let listener = TcpListener::bind(cfg.listen).await?;
-    eprintln!("socks-route listening on {}", listener.local_addr()?);
+    let listen = listener.local_addr()?;
     let slots = Arc::new(Semaphore::new(max_connections));
     let cfg = Arc::new(cfg);
+    let mut ready = Vec::new();
+    for (i, label) in ["v6", "v4"].into_iter().enumerate() {
+        if matches!(cfg.routes[i].endpoint, Endpoint::Dns { .. }) {
+            let cfg = Arc::clone(&cfg);
+            let (tx, rx) = oneshot::channel();
+            ready.push(rx);
+            tokio::spawn(async move {
+                cfg.routes[i]
+                    .endpoint
+                    .refresh_loop(listen, cfg.dns_refresh, label, tx)
+                    .await;
+            });
+        }
+    }
+    if timeout(Duration::from_secs(3), async {
+        for rx in ready {
+            let _ = rx.await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        eprintln!("upstream DNS is still resolving; starting listener");
+    }
+    eprintln!("socks-route listening on {listen}");
     loop {
         let permit = slots
             .clone()
@@ -354,7 +540,7 @@ async fn run(cfg: Config, max_connections: usize) -> io::Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileRoute {
-    address: SocketAddr,
+    address: String,
     username: Option<String>,
     password: Option<String>,
 }
@@ -367,6 +553,7 @@ struct FileConfig {
     final_timeout_ms: Option<u64>,
     client_timeout_ms: Option<u64>,
     route_ttl_secs: Option<u64>,
+    upstream_dns_refresh_secs: Option<u64>,
     max_connections: Option<usize>,
     workers: Option<usize>,
     v6: FileRoute,
@@ -404,8 +591,8 @@ fn from_file(path: &str) -> Result<(Config, usize, usize), AnyError> {
             .listen
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 10808))),
         routes: [
-            Upstream::configured(v6.address, v6.username, v6.password, "v6")?,
-            Upstream::configured(v4.address, v4.username, v4.password, "v4")?,
+            Upstream::configured(&v6.address, v6.username, v6.password, "v6")?,
+            Upstream::configured(&v4.address, v4.username, v4.password, "v4")?,
         ],
         primary: Duration::from_millis(check(
             raw.first_timeout_ms.unwrap_or(800),
@@ -424,6 +611,12 @@ fn from_file(path: &str) -> Result<(Config, usize, usize), AnyError> {
             1,
             60_000,
             "client_timeout_ms",
+        )?),
+        dns_refresh: Duration::from_secs(check(
+            raw.upstream_dns_refresh_secs.unwrap_or(60),
+            1,
+            86_400,
+            "upstream_dns_refresh_secs",
         )?),
         cache: Cache::new(Duration::from_secs(check(
             raw.route_ttl_secs.unwrap_or(600),
@@ -457,6 +650,7 @@ fn from_cli(args: &[String]) -> Result<(Config, usize, usize), AnyError> {
         primary: Duration::from_millis(value("FIRST_TIMEOUT_MS", 800, 1, 60_000)?),
         backup: Duration::from_millis(value("FINAL_TIMEOUT_MS", 4000, 1, 60_000)?),
         client_timeout: Duration::from_millis(value("CLIENT_TIMEOUT_MS", 3000, 1, 60_000)?),
+        dns_refresh: Duration::from_secs(value("UPSTREAM_DNS_REFRESH_SECS", 60, 1, 86_400)?),
         cache: Cache::new(Duration::from_secs(value(
             "ROUTE_TTL_SECS",
             600,
@@ -473,7 +667,7 @@ fn from_cli(args: &[String]) -> Result<(Config, usize, usize), AnyError> {
 
 fn main() -> Result<(), AnyError> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let usage = "Usage: socks-route --config <file.toml>\n       socks-route <v6-exit-IP:port> <v4-exit-IP:port> [loopback-IP:port]";
+    let usage = "Usage: socks-route --config <file.toml>\n       socks-route <v6-exit-host:port> <v4-exit-host:port> [loopback-IP:port]";
     let (cfg, max_connections, workers) = match args.as_slice() {
         [option] if matches!(option.as_str(), "-h" | "--help") => {
             println!("{usage}");
@@ -490,7 +684,11 @@ fn main() -> Result<(), AnyError> {
     if !cfg.listen.ip().is_loopback() {
         return Err("listen address must be loopback (local SOCKS has no authentication)".into());
     }
-    if cfg.routes.iter().any(|up| up.addr == cfg.listen) {
+    if cfg
+        .routes
+        .iter()
+        .any(|up| matches!(up.endpoint, Endpoint::Ip(a) if same_endpoint(a, cfg.listen)))
+    {
         return Err("upstream must not point to this listener".into());
     }
     tokio::runtime::Builder::new_multi_thread()
@@ -500,4 +698,62 @@ fn main() -> Result<(), AnyError> {
         .build()?
         .block_on(run(cfg, max_connections))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_accepts_ips_and_hostnames() {
+        for s in ["192.0.2.1:80", "[2001:db8::1]:80"] {
+            assert!(matches!(Endpoint::parse(s, "v4").unwrap(), Endpoint::Ip(_)));
+        }
+        for s in [
+            "localhost:80",
+            "exit.example.net:443",
+            "exit.example.net.:443",
+        ] {
+            assert!(matches!(
+                Endpoint::parse(s, "v4").unwrap(),
+                Endpoint::Dns { .. }
+            ));
+        }
+        for s in [
+            "https://exit.example.net:443",
+            "exit.example.net",
+            "exit.example.net:0",
+            "2001:db8::1:443",
+            "192.0.2.1:65536",
+            "[::]:80",
+            "0.0.0.0:80",
+        ] {
+            assert!(Endpoint::parse(s, "v4").is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn dns_refresh_keeps_stale_on_failure_and_forgets_removed_preference() {
+        let a = "192.0.2.1:80".parse().unwrap();
+        let b = "[2001:db8::1]:80".parse().unwrap();
+        let mut state = Resolved::default();
+        state.refresh(vec![a, b]);
+        state.preferred = Some(a);
+        state.refresh(vec![]);
+        assert_eq!(&*state.addresses, &[a, b]);
+        assert_eq!(state.preferred, Some(a));
+        state.refresh(vec![b, a]);
+        assert_eq!(state.preferred, Some(a));
+        state.refresh(vec![b]);
+        assert_eq!(&*state.addresses, &[b]);
+        assert_eq!(state.preferred, None);
+    }
+
+    #[test]
+    fn mapped_ipv6_cannot_bypass_self_connect_check() {
+        assert!(same_endpoint(
+            "127.0.0.1:80".parse().unwrap(),
+            "[::ffff:127.0.0.1]:80".parse().unwrap()
+        ));
+    }
 }

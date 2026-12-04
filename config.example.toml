@@ -3,11 +3,13 @@ first_timeout_ms = 800
 final_timeout_ms = 4000
 client_timeout_ms = 3000
 route_ttl_secs = 600
+upstream_dns_refresh_secs = 60
 max_connections = 4096
 workers = 2
 
 [v6]
 address = "192.0.2.10:1080"
+# address can also be "ipv6-exit.example.net:1080"
 # username = "replace-me"
 # password = "replace-me"
 

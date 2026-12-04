@@ -2,7 +2,39 @@
 
 给 3x-ui/Xray 的轻量 TCP SOCKS5 分流出站，Rust + Tokio。程序运行在中转机，后面接原有两台 SOCKS5 落地。
 
-## 配置和启动
+## Docker 快速使用
+
+在 **Linux 中转机**上把下面的示例保存为 `config.toml`，换成两台 SOCKS5 落地的地址。支持域名和 IP，无认证就不填写 `username` 和 `password`。
+
+```toml
+listen = "127.0.0.1:10808"
+
+[v6]
+address = "ipv6-exit.example.net:1080"
+
+[v4]
+address = "ipv4-exit.example.net:1080"
+# username = "replace-me"
+# password = "replace-me"
+```
+
+用能读取该文件的普通用户启动容器。公开镜像无需登录，Docker 会按架构拉取 AMD64 或 ARM64 版本。
+
+```bash
+chmod 600 config.toml
+docker run -d --init --name socks-route --restart unless-stopped --network host \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
+  --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
+  ghcr.io/ningyvu/socks-route:v0.3.0
+
+docker logs socks-route
+curl --proxy socks5h://127.0.0.1:10808 https://example.com/
+```
+
+在 3x-ui 新增 SOCKS 出站，地址填 `127.0.0.1:10808`，把要分流的 **TCP** 指向它。UDP 保留原路由。容器使用 host 网络，不需要映射端口。如 3x-ui 在普通 bridge 容器里，需让两者共享网络命名空间才能访问这个回环地址。改配置后执行 `docker restart socks-route`，不需要重建镜像。
+
+## 使用二进制
 
 从 GitHub Releases 下载对应架构的压缩包，或者按下面的 Docker 方式启动。发布流程构建 Linux x86-64 / ARM64、macOS Intel / Apple Silicon 和 Windows x64 / ARM64。Linux GNU 版发布目标使用 Ubuntu 22.04 构建。
 
@@ -30,32 +62,11 @@ address = "198.51.100.20:1080"
 # password = "replace-me"
 ```
 
-把两个示例 IP 换成实际落地的 SOCKS5 监听地址。这里只接受 IP 字面量，IPv6 地址写作 `[2001:db8::10]:1080`。落地监听地址本身可以是 IPv4，即使该节点对外使用 IPv6。SOCKS5 本身不加密，沿用已有可信链路或隧道。不要将包含真实地址或账号密码的 `config.toml` 提交到仓库。
+把两个示例 IP 换成实际落地的 SOCKS5 监听地址。可以填写 `exit.example.net:1080`、IPv4 或带方括号的 IPv6，如 `[2001:db8::10]:1080`。落地监听地址本身可以是 IPv4，即使该节点对外使用 IPv6。SOCKS5 本身不加密，沿用已有可信链路或隧道。不要将包含真实地址或账号密码的 `config.toml` 提交到仓库。
+
+填写域名时，程序启动后由系统 DNS 解析**落地入口**，默认每 60 秒后台刷新，短时解析失败时保留上一组可用结果并重试。没有缓存地址的落地暂不可用。代理请求不会触发 DNS，目标网站域名仍由落地解析。
 
 旧的命令行模式仍可用，例如 `./socks-route 192.0.2.10:1080 198.51.100.20:1080`。该模式通过 `V6_USER`、`V6_PASS` 和/或 `V4_USER`、`V4_PASS` 读取认证配置。
-
-## Docker（Linux 中转机）
-
-先从样例配置生成 `config.toml`，修改落地地址，然后在源码目录运行。
-
-```bash
-SOCKS_ROUTE_UID="$(id -u)" SOCKS_ROUTE_GID="$(id -g)" docker compose up -d --build
-docker compose logs socks-route
-```
-
-Compose 用 Linux host 网络，所以宿主机上的 Xray 能访问 `127.0.0.1:10808`，不用映射端口，服务仍然只监听回环地址。若 Xray 也在普通 bridge 容器中，需要让它与分流进程使用同一网络命名空间，例如让二者都用 host 网络。若以 root 管理主机，请为服务选一个普通 UID/GID，并让该 UID/GID 能读权限受限的配置文件。
-
-发布工作流会在 GHCR 推送 Linux `amd64` / `arm64` 镜像。发标签后可用相应的 `vX.Y.Z` 标签或 `latest`，手动触发主分支构建是 `edge`。私有 GHCR 包需要有读权限的账号先登录。
-
-```bash
-# 首次发布成功后才可拉取对应版本
-docker pull ghcr.io/ningyvu/socks-route:v0.2.1
-docker run -d --init --name socks-route --restart unless-stopped --network host \
-  --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
-  --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
-  ghcr.io/ningyvu/socks-route:v0.2.1
-```
 
 ## 接到 3x-ui
 
@@ -104,10 +115,20 @@ docker run -d --init --name socks-route --restart unless-stopped --network host 
 | `final_timeout_ms` | `FINAL_TIMEOUT_MS` | 4000 | 域名第二路或 IP 字面量唯一路的预算，范围 1–60000 |
 | `client_timeout_ms` | `CLIENT_TIMEOUT_MS` | 3000 | 本地握手预算，范围 1–60000，转发数据不受该超时限制 |
 | `route_ttl_secs` | `ROUTE_TTL_SECS` | 600 | 记住成功路线多久，0 禁用，范围 0–86400 |
+| `upstream_dns_refresh_secs` | `UPSTREAM_DNS_REFRESH_SECS` | 60 | 落地入口域名后台刷新间隔，范围 1–86400；失败时最多隔 5 秒重试，保留已有地址。不影响目标域名 |
 | `max_connections` | `MAX_CONNECTIONS` | 4096 | 最大在途连接数，范围 1–65536。按进程 FD、内存预算调整 |
 | `workers` | `WORKERS` | 2 | 异步工作线程数，范围 1–64 |
 
 跨洲链路如果经常能连通但 800 ms 内没返回 SOCKS5 CONNECT，可以把首路预算提高到 `1200` 或按实际握手延迟调整。超时只影响当前连接尝试，命中且正常的线路不会额外等待。
+
+## 从源码构建 Docker
+
+复制并编辑 `config.example.toml` 为 `config.toml` 后，在仓库目录执行。
+
+```bash
+SOCKS_ROUTE_UID="$(id -u)" SOCKS_ROUTE_GID="$(id -g)" docker compose up -d --build
+docker compose logs socks-route
+```
 
 ## 编译与自测
 

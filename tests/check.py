@@ -73,7 +73,9 @@ class Handler(socketserver.BaseRequestHandler):
                     s.sendall(server.name)
                     s.settimeout(1)
                     server.loser_data[addr] = s.recv(65536)
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
+                    # Winsock may report ConnectionAbortedError instead of
+                    # EOF/reset when the proxy has cancelled this TCP dial.
                     server.loser_data[addr] = b""
                 return
             if addr == b"alternate-reject.test":

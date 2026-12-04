@@ -58,7 +58,7 @@ class Handler(socketserver.BaseRequestHandler):
                 addr.lower() == b"timeout.test" or
                 (addr.lower() == b"port.test" and port == b"\x00\x50")
             ):
-                time.sleep(0.6)
+                time.sleep(0.8)
                 return
             if addr.lower() == b"reject.test" or (
                 server.name == b"v4" and addr.lower() == b"timeout.test" and server.reject_v4
@@ -83,8 +83,9 @@ class Upstream(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, name, auth=None):
-        super().__init__(("127.0.0.1", 0), Handler)
+    def __init__(self, name, auth=None, bind="127.0.0.1"):
+        self.address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+        super().__init__((bind, 0), Handler)
         self.name, self.auth = name, auth
         self.calls, self.reject_v4 = [], False
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -115,7 +116,9 @@ def request(addr, name=b"timeout.test", port=443, atyp=3, auth=None, cmd=1):
 def probe(addr, expected, **kw):
     s, rep = request(addr, **kw)
     with s:
-        assert rep == 0 and read(s, 2) == expected
+        assert rep == 0, f"SOCKS reply {rep}, expected route {expected!r} for {kw}"
+        actual = read(s, 2)
+        assert actual == expected, f"route {actual!r}, expected {expected!r} for {kw}"
 
 
 def checks(proxy, v6, v4):
@@ -197,9 +200,15 @@ def main():
     parser.add_argument("--dns", action="store_true", help="use localhost as an upstream hostname")
     parser.add_argument("--config", action="store_true", help="start using a generated TOML file")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp, Upstream(b"v6") as v6, Upstream(b"v4", AUTH) as v4:
+    bind = "127.0.0.1"
+    if args.dns:
+        local_ips = [result[4][0] for result in socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)]
+        assert "127.0.0.1" in local_ips or "::1" in local_ips, f"unexpected localhost: {local_ips}"
+        if "127.0.0.1" not in local_ips:
+            bind = "::1"
+    with tempfile.TemporaryDirectory() as tmp, Upstream(b"v6", bind=bind) as v6, Upstream(b"v4", AUTH, bind=bind) as v4:
         route_env = {**os.environ, "V4_USER": "tester", "V4_PASS": "secret",
-                     "FIRST_TIMEOUT_MS": "150", "ROUTE_TTL_SECS": "1"}
+                     "FIRST_TIMEOUT_MS": "300", "ROUTE_TTL_SECS": "1"}
         for name in ("V6_USER", "V6_PASS"):
             route_env.pop(name, None)
         v6_endpoint = f"127.0.0.1:{v6.server_address[1]}"
@@ -211,7 +220,7 @@ def main():
         if args.config:
             file = Path(tmp) / "settings.toml"
             file.write_text(
-                'listen = "127.0.0.1:0"\nfirst_timeout_ms = 150\nroute_ttl_secs = 1\n'
+                'listen = "127.0.0.1:0"\nfirst_timeout_ms = 300\nroute_ttl_secs = 1\n'
                 f'[v6]\naddress = "{v6_endpoint}"\n'
                 f'[v4]\naddress = "{v4_endpoint}"\nusername = "tester"\npassword = "secret"\n',
                 encoding="utf-8",
@@ -228,11 +237,12 @@ def main():
                     while (line := proc.stderr.readline()):
                         if line.startswith("socks-route listening on "):
                             break
+                        print(f"router startup: {line.strip()}", flush=True)
                     assert line, "socks-route exited before opening a listener"
                     proxy = ("127.0.0.1", int(line.strip().rsplit(":", 1)[1]))
                     checks(proxy, v6, v4)
                     if args.bench:
-                        bench(proxy, v6.server_address)
+                        bench(proxy, v6.server_address[:2])
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)

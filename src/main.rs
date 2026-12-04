@@ -14,6 +14,7 @@ use tokio::{
     io::{self as aio, AsyncReadExt, AsyncWriteExt},
     net::{lookup_host, TcpListener, TcpStream},
     sync::{oneshot, Semaphore},
+    task::JoinSet,
     time::{sleep, timeout},
 };
 
@@ -208,7 +209,7 @@ impl Endpoint {
             let cache = cache.lock().unwrap();
             (cache.addresses.clone(), cache.preferred)
         };
-        let mut addresses = preferred
+        let mut candidates = preferred
             .into_iter()
             .chain(
                 addresses
@@ -217,17 +218,40 @@ impl Endpoint {
                     .filter(|addr| Some(*addr) != preferred),
             )
             .peekable();
-        let mut error = io::Error::new(io::ErrorKind::NotFound, "no cached upstream address");
-        while let Some(addr) = addresses.next() {
-            let result = if addresses.peek().is_some() {
-                timeout(Duration::from_millis(250), TcpStream::connect(addr))
-                    .await
-                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        let first = candidates
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cached upstream address"))?;
+        if candidates.peek().is_none() {
+            return TcpStream::connect(first).await;
+        }
+        // Race only TCP dials, not SOCKS requests. A slow first address can
+        // still win, while an unreachable address cannot block the other family.
+        let mut pending = JoinSet::new();
+        pending.spawn(async move { (first, TcpStream::connect(first).await) });
+        let mut delay = Duration::from_millis(if preferred.is_some() { 150 } else { 50 });
+        let mut error = io::Error::new(io::ErrorKind::NotConnected, "upstream dial failed");
+        loop {
+            if pending.is_empty() {
+                let Some(addr) = candidates.next() else {
+                    return Err(error);
+                };
+                pending.spawn(async move { (addr, TcpStream::connect(addr).await) });
+            }
+            let completed = if candidates.peek().is_some() {
+                match timeout(delay, pending.join_next()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let addr = candidates.next().expect("peek found an address");
+                        pending.spawn(async move { (addr, TcpStream::connect(addr).await) });
+                        delay = Duration::from_millis(50);
+                        continue;
+                    }
+                }
             } else {
-                TcpStream::connect(addr).await
+                pending.join_next().await
             };
-            match result {
-                Ok(socket) => {
+            match completed {
+                Some(Ok((addr, Ok(socket)))) => {
                     if preferred != Some(addr) {
                         let mut cache = cache.lock().unwrap();
                         if cache.addresses.contains(&addr) {
@@ -236,10 +260,15 @@ impl Endpoint {
                     }
                     return Ok(socket);
                 }
-                Err(e) => error = e,
+                Some(Ok((_, Err(e)))) => {
+                    error = e;
+                    if let Some(addr) = candidates.next() {
+                        pending.spawn(async move { (addr, TcpStream::connect(addr).await) });
+                    }
+                }
+                Some(Err(_)) | None => {}
             }
         }
-        Err(error)
     }
 }
 

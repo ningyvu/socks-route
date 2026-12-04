@@ -26,7 +26,7 @@ docker run -d --init --name socks-route --restart unless-stopped --network host 
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
   --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
-  ghcr.io/ningyvu/socks-route:v0.3.0
+  ghcr.io/ningyvu/socks-route:v0.3.1
 
 docker logs socks-route
 curl --proxy socks5h://127.0.0.1:10808 https://example.com/

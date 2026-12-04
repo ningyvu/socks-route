@@ -1,0 +1,20 @@
+services:
+  socks-route:
+    image: socks-route:local
+    build: .
+    network_mode: host
+    init: true
+    user: "${SOCKS_ROUTE_UID:-65532}:${SOCKS_ROUTE_GID:-65532}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    ulimits:
+      nofile: 16384
+    volumes:
+      - type: bind
+        source: ./config.toml
+        target: /etc/socks-route/config.toml
+        read_only: true
+        bind:
+          create_host_path: false

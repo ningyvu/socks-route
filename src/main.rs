@@ -1,0 +1,499 @@
+use serde::Deserialize;
+use std::{
+    collections::hash_map::RandomState,
+    env,
+    error::Error,
+    fs,
+    hash::{BuildHasher, Hash, Hasher},
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{self as aio, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    time::{sleep, timeout},
+};
+
+const V6: usize = 0;
+const V4: usize = 1;
+const SHARDS: usize = 64;
+const SLOTS: usize = 256;
+
+struct Entry {
+    key: Box<[u8]>,
+    route: usize,
+    expiry: Instant,
+}
+
+// Fixed size, single-slot lookup. Collisions only cause misses, never a wrong hit.
+struct Cache {
+    hash: RandomState,
+    shards: Vec<Mutex<Vec<Option<Entry>>>>,
+    ttl: Duration,
+}
+impl Cache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            hash: RandomState::new(),
+            shards: (0..SHARDS)
+                .map(|_| Mutex::new((0..SLOTS).map(|_| None).collect()))
+                .collect(),
+            ttl,
+        }
+    }
+    fn index(&self, key: &[u8]) -> (usize, usize) {
+        let mut h = self.hash.build_hasher();
+        key.hash(&mut h);
+        let i = h.finish() as usize;
+        (i % SHARDS, (i / SHARDS) % SLOTS)
+    }
+    fn get(&self, key: &[u8]) -> Option<usize> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let (shard, slot) = self.index(key);
+        let guard = self.shards[shard].lock().unwrap();
+        guard[slot]
+            .as_ref()
+            .filter(|e| e.key.as_ref() == key && Instant::now() < e.expiry)
+            .map(|e| e.route)
+    }
+    fn put(&self, key: &[u8], route: usize) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let (shard, slot) = self.index(key);
+        let mut guard = self.shards[shard].lock().unwrap();
+        let now = Instant::now();
+        if let Some(e) = &guard[slot] {
+            if e.route == route && e.key.as_ref() == key && now < e.expiry {
+                return;
+            }
+        }
+        guard[slot] = Some(Entry {
+            key: key.into(),
+            route,
+            expiry: now + self.ttl,
+        });
+    }
+}
+
+struct Upstream {
+    addr: SocketAddr,
+    auth: Option<Vec<u8>>,
+}
+type AnyError = Box<dyn Error + Send + Sync>;
+impl Upstream {
+    fn new(addr: &str, prefix: &str) -> Result<Self, AnyError> {
+        fn read(name: &str) -> Result<Option<String>, AnyError> {
+            match env::var(name) {
+                Ok(s) => Ok(Some(s)),
+                Err(env::VarError::NotPresent) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+        Self::configured(
+            addr.parse()?,
+            read(&format!("{prefix}_USER"))?,
+            read(&format!("{prefix}_PASS"))?,
+            prefix,
+        )
+    }
+
+    fn configured(
+        addr: SocketAddr,
+        user: Option<String>,
+        pass: Option<String>,
+        label: &str,
+    ) -> Result<Self, AnyError> {
+        let auth = match (user, pass) {
+            (None, None) => None,
+            (Some(u), Some(p)) if (1..=255).contains(&u.len()) && (1..=255).contains(&p.len()) => {
+                let mut msg = vec![1, u.len() as u8];
+                msg.extend(u.as_bytes());
+                msg.push(p.len() as u8);
+                msg.extend(p.as_bytes());
+                Some(msg)
+            }
+            _ => {
+                return Err(format!(
+                    "{label}: username and password must both be 1–255 UTF-8 bytes"
+                )
+                .into())
+            }
+        };
+        if addr.port() == 0 || addr.ip().is_unspecified() {
+            return Err(
+                format!("{label}: upstream must have a concrete IP and nonzero port").into(),
+            );
+        }
+        Ok(Self { addr, auth })
+    }
+}
+struct Config {
+    listen: SocketAddr,
+    routes: [Upstream; 2],
+    primary: Duration,
+    backup: Duration,
+    client_timeout: Duration,
+    cache: Cache,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid SOCKS5 frame")
+}
+
+async fn read_addr(s: &mut TcpStream, buf: &mut [u8; 262]) -> io::Result<usize> {
+    let size = match buf[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            s.read_exact(&mut buf[4..5]).await?;
+            if buf[4] == 0 {
+                return Err(invalid());
+            }
+            let end = 5 + buf[4] as usize + 2;
+            s.read_exact(&mut buf[5..end]).await?;
+            return Ok(end);
+        }
+        _ => return Err(invalid()),
+    };
+    s.read_exact(&mut buf[4..4 + size]).await?;
+    Ok(4 + size)
+}
+
+async fn send_failure(s: &mut TcpStream, rep: u8) -> io::Result<()> {
+    s.write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0]).await
+}
+
+async fn client_request(s: &mut TcpStream, req: &mut [u8; 262]) -> io::Result<usize> {
+    let mut hello = [0; 2];
+    s.read_exact(&mut hello).await?;
+    if hello[0] != 5 || hello[1] == 0 {
+        return Err(invalid());
+    }
+    let mut methods = [0; 255];
+    let offered = &mut methods[..hello[1] as usize];
+    s.read_exact(offered).await?;
+    if !offered.contains(&0) {
+        s.write_all(&[5, 255]).await?;
+        return Err(invalid());
+    }
+    s.write_all(&[5, 0]).await?;
+    s.read_exact(&mut req[..4]).await?;
+    if req[0] != 5 || req[2] != 0 {
+        return Err(invalid());
+    }
+    if req[1] != 1 {
+        send_failure(s, 7).await?;
+        return Err(invalid());
+    }
+    if !matches!(req[3], 1 | 3 | 4) {
+        send_failure(s, 8).await?;
+        return Err(invalid());
+    }
+    read_addr(s, req).await
+}
+
+struct Connected {
+    socket: TcpStream,
+    reply: [u8; 262],
+    reply_len: usize,
+}
+enum AttemptError {
+    Io,
+    Rejected(u8),
+}
+impl From<io::Error> for AttemptError {
+    fn from(_: io::Error) -> Self {
+        Self::Io
+    }
+}
+async fn dial(up: &Upstream, req: &[u8]) -> Result<Connected, AttemptError> {
+    let mut socket = TcpStream::connect(up.addr).await?;
+    socket.set_nodelay(true)?;
+    let method = if up.auth.is_some() { 2 } else { 0 };
+    socket.write_all(&[5, 1, method]).await?;
+    let mut selection = [0; 2];
+    socket.read_exact(&mut selection).await?;
+    if selection != [5, method] {
+        return Err(AttemptError::Io);
+    }
+    if let Some(auth) = &up.auth {
+        socket.write_all(auth).await?;
+        socket.read_exact(&mut selection).await?;
+        if selection != [1, 0] {
+            return Err(AttemptError::Io);
+        }
+    }
+    socket.write_all(req).await?;
+    let mut reply = [0; 262];
+    socket.read_exact(&mut reply[..4]).await?;
+    if reply[0] != 5 || reply[2] != 0 {
+        return Err(AttemptError::Io);
+    }
+    if reply[1] != 0 {
+        return Err(AttemptError::Rejected(reply[1]));
+    }
+    let reply_len = read_addr(&mut socket, &mut reply).await?;
+    Ok(Connected {
+        socket,
+        reply,
+        reply_len,
+    })
+}
+
+async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
+    client.set_nodelay(true)?;
+    let mut req = [0; 262];
+    let len = timeout(cfg.client_timeout, client_request(&mut client, &mut req)).await??;
+
+    // Only the cache key is normalized. The original SOCKS address goes upstream.
+    let mut key_buf = [0; 257];
+    let hostname = req[3] == 3;
+    let key = if hostname {
+        let host = &req[5..len - 2];
+        let n = host.len();
+        key_buf[..n].copy_from_slice(host);
+        key_buf[..n].make_ascii_lowercase();
+        key_buf[n..n + 2].copy_from_slice(&req[len - 2..len]);
+        &key_buf[..n + 2]
+    } else {
+        &key_buf[..0]
+    };
+
+    let cached = if hostname { cfg.cache.get(key) } else { None };
+    let first = cached.unwrap_or(if req[3] == 1 { V4 } else { V6 });
+    // IP literals have a fixed family. Only a domain can be resolved on the other route.
+    let tries = if hostname { 2 } else { 1 };
+    let mut connected = None;
+    let mut rep = 1;
+    for i in 0..tries {
+        let route = first ^ i;
+        let budget = if i + 1 == tries {
+            cfg.backup
+        } else {
+            cfg.primary
+        };
+        match timeout(budget, dial(&cfg.routes[route], &req[..len])).await {
+            Ok(Ok(conn)) => {
+                if hostname && cached != Some(route) {
+                    cfg.cache.put(key, route);
+                }
+                connected = Some(conn);
+                break;
+            }
+            Ok(Err(AttemptError::Rejected(code))) => rep = code,
+            Ok(Err(AttemptError::Io)) | Err(_) => {}
+        }
+    }
+    let Some(mut remote) = connected else {
+        return timeout(cfg.client_timeout, send_failure(&mut client, rep)).await?;
+    };
+    timeout(
+        cfg.client_timeout,
+        client.write_all(&remote.reply[..remote.reply_len]),
+    )
+    .await??;
+    // No per-packet DNS, route lookup, locking, logging, or task spawning.
+    // This preserves TCP half-closes and delivers backpressure in both directions.
+    aio::copy_bidirectional_with_sizes(&mut client, &mut remote.socket, 32 * 1024, 32 * 1024)
+        .await?;
+    Ok(())
+}
+
+fn value<T: std::str::FromStr>(name: &str, default: T, min: T, max: T) -> Result<T, AnyError>
+where
+    T: PartialOrd,
+{
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(default),
+        Ok(s) => match s.parse::<T>() {
+            Ok(n) if n >= min && n <= max => Ok(n),
+            _ => Err(format!("invalid {name}; see README for allowed range").into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn run(cfg: Config, max_connections: usize) -> io::Result<()> {
+    let listener = TcpListener::bind(cfg.listen).await?;
+    eprintln!("socks-route listening on {}", listener.local_addr()?);
+    let slots = Arc::new(Semaphore::new(max_connections));
+    let cfg = Arc::new(cfg);
+    loop {
+        let permit = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore is never closed");
+        match listener.accept().await {
+            Ok((client, _)) => {
+                let cfg = cfg.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = handle(client, &cfg).await;
+                });
+            }
+            Err(e) => {
+                drop(permit);
+                eprintln!("accept: {e}");
+                sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRoute {
+    address: SocketAddr,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    listen: Option<SocketAddr>,
+    first_timeout_ms: Option<u64>,
+    final_timeout_ms: Option<u64>,
+    client_timeout_ms: Option<u64>,
+    route_ttl_secs: Option<u64>,
+    max_connections: Option<usize>,
+    workers: Option<usize>,
+    v6: FileRoute,
+    v4: FileRoute,
+}
+fn check<T: PartialOrd>(n: T, min: T, max: T, name: &str) -> Result<T, AnyError> {
+    if n >= min && n <= max {
+        Ok(n)
+    } else {
+        Err(format!("{name} out of range; see README").into())
+    }
+}
+
+fn from_file(path: &str) -> Result<(Config, usize, usize), AnyError> {
+    let input =
+        fs::read_to_string(path).map_err(|e| format!("cannot read configuration {path:?}: {e}"))?;
+    let raw: FileConfig = toml::from_str(&input).map_err(|e| {
+        // Parser diagnostics can contain credentials, so report only the location.
+        let location = e.span().map_or(String::new(), |span| {
+            let line = input.as_bytes()[..span.start.min(input.len())]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1;
+            format!(" near line {line}")
+        });
+        format!(
+            "invalid TOML configuration{location}; check field names, types and required tables"
+        )
+    })?;
+    let v6 = raw.v6;
+    let v4 = raw.v4;
+    let cfg = Config {
+        listen: raw
+            .listen
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 10808))),
+        routes: [
+            Upstream::configured(v6.address, v6.username, v6.password, "v6")?,
+            Upstream::configured(v4.address, v4.username, v4.password, "v4")?,
+        ],
+        primary: Duration::from_millis(check(
+            raw.first_timeout_ms.unwrap_or(800),
+            1,
+            60_000,
+            "first_timeout_ms",
+        )?),
+        backup: Duration::from_millis(check(
+            raw.final_timeout_ms.unwrap_or(4000),
+            1,
+            60_000,
+            "final_timeout_ms",
+        )?),
+        client_timeout: Duration::from_millis(check(
+            raw.client_timeout_ms.unwrap_or(3000),
+            1,
+            60_000,
+            "client_timeout_ms",
+        )?),
+        cache: Cache::new(Duration::from_secs(check(
+            raw.route_ttl_secs.unwrap_or(600),
+            0,
+            86_400,
+            "route_ttl_secs",
+        )?)),
+    };
+    let slots = check(
+        raw.max_connections.unwrap_or(4096),
+        1,
+        65_536,
+        "max_connections",
+    )?;
+    let workers = check(raw.workers.unwrap_or(2), 1, 64, "workers")?;
+    Ok((cfg, slots, workers))
+}
+
+fn from_cli(args: &[String]) -> Result<(Config, usize, usize), AnyError> {
+    let listen = args
+        .get(2)
+        .map(String::as_str)
+        .unwrap_or("127.0.0.1:10808")
+        .parse()?;
+    let cfg = Config {
+        listen,
+        routes: [
+            Upstream::new(&args[0], "V6")?,
+            Upstream::new(&args[1], "V4")?,
+        ],
+        primary: Duration::from_millis(value("FIRST_TIMEOUT_MS", 800, 1, 60_000)?),
+        backup: Duration::from_millis(value("FINAL_TIMEOUT_MS", 4000, 1, 60_000)?),
+        client_timeout: Duration::from_millis(value("CLIENT_TIMEOUT_MS", 3000, 1, 60_000)?),
+        cache: Cache::new(Duration::from_secs(value(
+            "ROUTE_TTL_SECS",
+            600,
+            0,
+            86_400,
+        )?)),
+    };
+    Ok((
+        cfg,
+        value("MAX_CONNECTIONS", 4096, 1, 65_536)?,
+        value("WORKERS", 2, 1, 64)?,
+    ))
+}
+
+fn main() -> Result<(), AnyError> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let usage = "Usage: socks-route --config <file.toml>\n       socks-route <v6-exit-IP:port> <v4-exit-IP:port> [loopback-IP:port]";
+    let (cfg, max_connections, workers) = match args.as_slice() {
+        [option] if matches!(option.as_str(), "-h" | "--help") => {
+            println!("{usage}");
+            return Ok(());
+        }
+        [option] if matches!(option.as_str(), "-V" | "--version") => {
+            println!("socks-route {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        [option, path] if option == "--config" => from_file(path)?,
+        [first, ..] if !first.starts_with('-') && (2..=3).contains(&args.len()) => from_cli(&args)?,
+        _ => return Err(usage.into()),
+    };
+    if !cfg.listen.ip().is_loopback() {
+        return Err("listen address must be loopback (local SOCKS has no authentication)".into());
+    }
+    if cfg.routes.iter().any(|up| up.addr == cfg.listen) {
+        return Err("upstream must not point to this listener".into());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .worker_threads(workers)
+        .build()?
+        .block_on(run(cfg, max_connections))?;
+    Ok(())
+}

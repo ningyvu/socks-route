@@ -1,0 +1,8 @@
+/target/
+/bin/
+/dist/
+/config.toml
+/tests/__pycache__/
+*.env
+
+__pycache__/

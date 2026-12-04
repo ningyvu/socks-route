@@ -1,2 +1,129 @@
 # socks-route
-Rust SOCKS5 TCP router with cached IPv6/IPv4 exit selection.
+
+给 3x-ui/Xray 的轻量 TCP SOCKS5 分流出站，Rust + Tokio。程序运行在中转机，后面接原有两台 SOCKS5 落地。
+
+## 配置和启动
+
+从 GitHub Releases 下载对应架构的压缩包，或者按下面的 Docker 方式启动。发布流程构建 Linux x86-64 / ARM64、macOS Intel / Apple Silicon 和 Windows x64 / ARM64。Linux GNU 版发布目标使用 Ubuntu 22.04 构建。
+
+```bash
+cp config.example.toml config.toml
+chmod 600 config.toml
+# 编辑 config.toml 中的两个 address，再启动
+./socks-route --config config.toml
+
+# 单独测试，socks5h 确保 curl 把域名交给代理
+curl -v --proxy socks5h://127.0.0.1:10808 https://example.com/
+```
+
+Windows 用 `.\socks-route.exe --config config.toml`。程序启动时读取一次配置，修改后重启。配置文件模式不会再用环境变量覆写文件设置。最小配置如下。
+
+```toml
+listen = "127.0.0.1:10808"
+
+[v6]
+address = "192.0.2.10:1080"
+
+[v4]
+address = "198.51.100.20:1080"
+# username = "replace-me"
+# password = "replace-me"
+```
+
+把两个示例 IP 换成实际落地的 SOCKS5 监听地址。这里只接受 IP 字面量，IPv6 地址写作 `[2001:db8::10]:1080`。落地监听地址本身可以是 IPv4，即使该节点对外使用 IPv6。SOCKS5 本身不加密，沿用已有可信链路或隧道。不要将包含真实地址或账号密码的 `config.toml` 提交到仓库。
+
+旧的命令行模式仍可用，例如 `./socks-route 192.0.2.10:1080 198.51.100.20:1080`。该模式通过 `V6_USER`、`V6_PASS` 和/或 `V4_USER`、`V4_PASS` 读取认证配置。
+
+## Docker（Linux 中转机）
+
+先从样例配置生成 `config.toml`，修改落地地址，然后在源码目录运行。
+
+```bash
+SOCKS_ROUTE_UID="$(id -u)" SOCKS_ROUTE_GID="$(id -g)" docker compose up -d --build
+docker compose logs socks-route
+```
+
+Compose 用 Linux host 网络，所以宿主机上的 Xray 能访问 `127.0.0.1:10808`，不用映射端口，服务仍然只监听回环地址。若 Xray 也在普通 bridge 容器中，需要让它与分流进程使用同一网络命名空间，例如让二者都用 host 网络。若以 root 管理主机，请为服务选一个普通 UID/GID，并让该 UID/GID 能读权限受限的配置文件。
+
+发布工作流会在 GHCR 推送 Linux `amd64` / `arm64` 镜像。发标签后可用相应的 `vX.Y.Z` 标签或 `latest`，手动触发主分支构建是 `edge`。私有 GHCR 包需要有读权限的账号先登录。
+
+```bash
+# 首次发布成功后才可拉取对应版本
+docker pull ghcr.io/ningyvu/socks-route:v0.2.0
+docker run -d --init --name socks-route --restart unless-stopped --network host \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
+  --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
+  ghcr.io/ningyvu/socks-route:v0.2.0
+```
+
+## 接到 3x-ui
+
+1. 新建 SOCKS 出站 `socks-route`，地址 `127.0.0.1`，端口 `10808`，不填账号密码。
+2. 新建路由规则，把你要分流的入站流量中 **TCP** 指向该出站，放在可能抢先匹配的宽泛规则之前。若需要保留直连、内网阻断等例外，把那些规则放在这条规则前面。**UDP 保留原路由**。
+3. 让客户端把域名传给 Xray，并检查这条出站的实际目标仍然是域名。Xray 的路由策略 `AsIs` 不会为匹配而解析域名。它不能把客户端已经送来的 IP 变回域名，不需要为此改动其他依赖 IP 匹配的规则。
+4. 如果 3x-ui 在 Docker 中，容器的 `127.0.0.1` 不等于宿主机的 `127.0.0.1`。可在同一网络命名空间运行，或在 Linux 上按既有部署方案配置 host 网络。程序故意只允许监听回环地址。
+
+当前 Xray 配置片段（分别加入现有 `outbounds` 和 `routing.rules`，不要覆盖整份配置）。
+
+```json
+{
+  "tag": "socks-route",
+  "protocol": "socks",
+  "settings": {
+    "address": "127.0.0.1",
+    "port": 10808
+  }
+}
+```
+
+```json
+{
+  "type": "field",
+  "inboundTag": ["换成你的入站 tag"],
+  "network": "tcp",
+  "outboundTag": "socks-route"
+}
+```
+
+参考 [Xray SOCKS 出站](https://xtls.github.io/config/outbounds/socks.html) 和 [Xray 路由](https://xtls.github.io/config/routing.html)。
+
+## 实际如何选路
+
+- **域名首次访问**先送给 v6 优选落地，原始域名原样传递。若 SOCKS5 CONNECT 被拒绝、连接断开或首路预算耗尽，则改试 v4。中转机不查询目标的 A 或 AAAA 记录。
+- **域名再次访问**按「域名 + 目标端口」读取上次的成功路线。比如 `example.com:443` 走 v4 成功，下一次直接走 v4。若缓存路线失败，会立即或在超时后试另一条，成功后换缓存。默认 10 分钟后重新按 v6 优先尝试，命中不续期。缓存只存在内存中，容量固定为 16,384 项，哈希冲突会覆盖同槽旧项。
+- **明确的 IP**按地址族走对应落地。程序不会用一个 IPv4 地址推测另一条 IPv6 地址，反之亦然。
+- **“走了 v6 落地”不等于“目标连接是 IPv6”**。程序能选择落地，目标域名实际用 IPv4 还是 IPv6，由落地 SOCKS5 的解析和拨号策略决定。如果 v6 落地仍会用它自己的 IPv4 连目标，它报 CONNECT 成功后，中转不会换路。想强制两台落地分别用 IPv6 和 IPv4，需要在落地端配置。
+- 只判断 SOCKS5 CONNECT 是否成功，不探测 TLS/HTTP、不按吞吐自动择优，已建立连接不迁移。只实现 TCP CONNECT，不实现 UDP ASSOCIATE 和 BIND。
+
+## 参数
+
+| TOML 键 | 环境变量（命令行模式） | 默认值 | 说明 |
+|---|---|---:|---|
+| `first_timeout_ms` | `FIRST_TIMEOUT_MS` | 800 | 域名首路的完整 SOCKS5 建连预算，含落地 TCP、认证、目标 CONNECT。范围 1–60000 |
+| `final_timeout_ms` | `FINAL_TIMEOUT_MS` | 4000 | 域名第二路或 IP 字面量唯一路的预算，范围 1–60000 |
+| `client_timeout_ms` | `CLIENT_TIMEOUT_MS` | 3000 | 本地握手预算，范围 1–60000，转发数据不受该超时限制 |
+| `route_ttl_secs` | `ROUTE_TTL_SECS` | 600 | 记住成功路线多久，0 禁用，范围 0–86400 |
+| `max_connections` | `MAX_CONNECTIONS` | 4096 | 最大在途连接数，范围 1–65536。按进程 FD、内存预算调整 |
+| `workers` | `WORKERS` | 2 | 异步工作线程数，范围 1–64 |
+
+跨洲链路如果经常能连通但 800 ms 内没返回 SOCKS5 CONNECT，可以把首路预算提高到 `1200` 或按实际握手延迟调整。超时只影响当前连接尝试，命中且正常的线路不会额外等待。
+
+## 编译与自测
+
+```bash
+cargo build --release --locked
+python3 tests/check.py ./target/release/socks-route --config --bench
+```
+
+原始压测版本使用 Rust 1.85.1 / Tokio 1.43.1。测试在本机启动两个模拟落地，不访问公网。覆盖原样传域名、IPv6 首路超时、IPv4 认证回退、命中和过期、端口隔离、IPv4/IPv6 字面量、失败码、TCP 半关闭和并发连接。吞吐对照是同一个本地模拟 SOCKS5、TCP 单流、每轮 128 MiB。一次发布版测试中，转发前后建连到首字节 p50 从 0.408 ms 到 0.489 ms，p95 从 0.618 ms 到 0.762 ms。单流吞吐中位数从 23.34 Gbit/s 到 15.48 Gbit/s。它只能说明本机增加一层转发的开销，不代表你 VPS 的实测性能。转发循环没有 DNS、选路、缓存访问或逐包日志。转发缓冲区为每个方向 32 KiB，建立后的 4096 个并发连接若都在转发，用户态转发缓冲区约 256 MiB，另有连接状态与内核缓冲开销。
+
+## 开机自启（可选）
+
+将程序装到 `/usr/local/bin/socks-route`，先把 `deploy/socks-route.service` 里的两个示例落地地址换掉，再安装到 `/etc/systemd/system/`。如果有账号密码，可在 `/etc/socks-route.env`（权限 `0600`）里配置，格式见样例。
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now socks-route
+sudo systemctl status socks-route
+```

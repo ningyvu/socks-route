@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Local SOCKS5 integration test and optional TCP loopback comparison."""
+import argparse
+import concurrent.futures
+import os
+import socket
+import socketserver
+import statistics
+import subprocess
+import tempfile
+from pathlib import Path
+import threading
+import time
+
+OK = b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+AUTH = (b"tester", b"secret")
+CHUNK = b"x" * (256 << 10)
+BULK_BYTES = 128 << 20
+
+
+def read(sock, n):
+    parts = bytearray()
+    while len(parts) < n:
+        chunk = sock.recv(n - len(parts))
+        if not chunk:
+            raise EOFError(f"expected {n}, got {len(parts)}")
+        parts += chunk
+    return bytes(parts)
+
+
+def read_addr(sock, atyp):
+    if atyp == 3:
+        return read(sock, read(sock, 1)[0]), read(sock, 2)
+    return read(sock, {1: 4, 4: 16}[atyp]), read(sock, 2)
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        s, server = self.request, self.server
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            version, count = read(s, 2)
+            methods = read(s, count)
+            method = 2 if server.auth else 0
+            assert version == 5 and method in methods
+            s.sendall(bytes([5, method]))
+            if server.auth:
+                version, length = read(s, 2)
+                usr = read(s, length)
+                pwd = read(s, read(s, 1)[0])
+                assert version == 1 and (usr, pwd) == server.auth
+                s.sendall(b"\x01\x00")
+            version, cmd, rsv, atyp = read(s, 4)
+            assert (version, cmd, rsv) == (5, 1, 0)
+            addr, port = read_addr(s, atyp)
+            server.calls.append((atyp, addr, int.from_bytes(port, "big")))
+            if server.name == b"v6" and (
+                addr.lower() == b"timeout.test" or
+                (addr.lower() == b"port.test" and port == b"\x00\x50")
+            ):
+                time.sleep(0.6)
+                return
+            if addr.lower() == b"reject.test" or (
+                server.name == b"v4" and addr.lower() == b"timeout.test" and server.reject_v4
+            ):
+                s.sendall(b"\x05\x04" + OK[2:])
+                return
+            s.sendall(OK)
+            if addr == b"bulk.test":
+                for _ in range(BULK_BYTES // len(CHUNK)):
+                    s.sendall(CHUNK)
+                return
+            s.sendall(server.name)
+            while (data := s.recv(65536)):
+                s.sendall(data)
+            s.sendall(b"EOF")
+        except (EOFError, BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class Upstream(socketserver.ThreadingTCPServer):
+    request_queue_size = 256
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, name, auth=None):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.name, self.auth = name, auth
+        self.calls, self.reject_v4 = [], False
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+def request(addr, name=b"timeout.test", port=443, atyp=3, auth=None, cmd=1):
+    s = socket.create_connection(addr, timeout=5)
+    try:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        method = 2 if auth else 0
+        s.sendall(bytes([5, 1, method]))
+        assert read(s, 2) == bytes([5, method])
+        if auth:
+            user, pwd = auth
+            s.sendall(bytes([1, len(user)]) + user + bytes([len(pwd)]) + pwd)
+            assert read(s, 2) == b"\x01\x00"
+        addr_field = bytes([len(name)]) + name if atyp == 3 else name
+        s.sendall(bytes([5, cmd, 0, atyp]) + addr_field + port.to_bytes(2, "big"))
+        version, rep, rsv, reply_type = read(s, 4)
+        assert (version, rsv) == (5, 0)
+        read_addr(s, reply_type)
+        return s, rep
+    except BaseException:
+        s.close()
+        raise
+
+
+def probe(addr, expected, **kw):
+    s, rep = request(addr, **kw)
+    with s:
+        assert rep == 0 and read(s, 2) == expected
+
+
+def checks(proxy, v6, v4):
+    probe(proxy, b"v6", name=b"healthy.test")
+    assert v6.calls[-1] == (3, b"healthy.test", 443)
+    assert not v4.calls
+    probe(proxy, b"v4", name=b"Timeout.TEST")
+    assert v4.calls[-1] == (3, b"Timeout.TEST", 443)
+    start = len(v6.calls)
+    probe(proxy, b"v4")
+    assert len(v6.calls) == start, "cache hit tried v6"
+    probe(proxy, b"v4", name=b"port.test", port=80)
+    probe(proxy, b"v6", name=b"port.test", port=443)
+    probe(proxy, b"v6", name=socket.inet_pton(socket.AF_INET6, "2001:db8::1"), atyp=4)
+    probe(proxy, b"v4", name=socket.inet_aton("192.0.2.1"), atyp=1)
+    time.sleep(1.10)
+    start = len(v6.calls)
+    probe(proxy, b"v4")
+    assert len(v6.calls) == start + 1, "expired entry did not retry v6"
+    v4.reject_v4 = True
+    for name, cmd, code in [(b"timeout.test", 1, 4), (b"reject.test", 1, 4), (b"x", 3, 7)]:
+        s, rep = request(proxy, name=name, cmd=cmd)
+        with s:
+            assert rep == code
+    v4.reject_v4 = False
+    probe(proxy, b"v6", name=b"a" * 255)
+    data = bytes(range(256)) * 4096
+    s, rep = request(proxy, name=b"echo.test")
+    with s:
+        assert rep == 0 and read(s, 2) == b"v6"
+        s.sendall(data)
+        s.shutdown(socket.SHUT_WR)
+        assert read(s, len(data) + 3) == data + b"EOF"
+        assert s.recv(1) == b""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(lambda _: probe(proxy, b"v6", name=b"echo.test"), range(128)))
+    print("PASS: routing, timeout fallback, cache hit/expiry, raw domain, port keys, "
+          "IP literals, auth, errors, half-close and concurrent TCP", flush=True)
+
+
+def bench(proxy, direct):
+    times = [[], []]
+    pairs = [(direct, b"v6"), (proxy, b"v6")]
+    for _ in range(200):
+        for i, (addr, tag) in enumerate(pairs):
+            t = time.perf_counter_ns()
+            probe(addr, tag, name=b"perf.test")
+            times[i].append((time.perf_counter_ns() - t) / 1e6)
+    rates = [[], []]
+    buf = bytearray(256 << 10)
+    for r in range(7):
+        for i in (range(2) if r % 2 == 0 else reversed(range(2))):
+            s, rep = request(pairs[i][0], name=b"bulk.test")
+            with s:
+                assert rep == 0
+                total = 0
+                t = time.perf_counter()
+                while (n := s.recv_into(buf)):
+                    total += n
+                duration = time.perf_counter() - t
+                assert total == BULK_BYTES
+                rates[i].append(total * 8 / duration / 1e9)
+    for i, label in enumerate(["direct mock SOCKS", "via Rust router"]):
+        p95 = sorted(times[i])[int(len(times[i]) * .95) - 1]
+        print(f"{label}: connect + first bytes p50 {statistics.median(times[i]):.3f} ms, "
+              f"p95 {p95:.3f} ms; 128 MiB throughput median {statistics.median(rates[i]):.2f} Gbit/s")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--config", action="store_true", help="start using a generated TOML file")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp, Upstream(b"v6") as v6, Upstream(b"v4", AUTH) as v4:
+        route_env = {**os.environ, "V4_USER": "tester", "V4_PASS": "secret",
+                     "FIRST_TIMEOUT_MS": "150", "ROUTE_TTL_SECS": "1"}
+        for name in ("V6_USER", "V6_PASS"):
+            route_env.pop(name, None)
+        v6_endpoint = f"127.0.0.1:{v6.server_address[1]}"
+        v4_endpoint = f"127.0.0.1:{v4.server_address[1]}"
+        command = [args.binary, v6_endpoint, v4_endpoint, "127.0.0.1:0"]
+        if args.config:
+            file = Path(tmp) / "settings.toml"
+            file.write_text(
+                'listen = "127.0.0.1:0"\nfirst_timeout_ms = 150\nroute_ttl_secs = 1\n'
+                f'[v6]\naddress = "{v6_endpoint}"\n'
+                f'[v4]\naddress = "{v4_endpoint}"\nusername = "tester"\npassword = "secret"\n',
+                encoding="utf-8",
+            )
+            route_env["V4_USER"] = "ignored-in-file-mode"
+            command = [args.binary, "--config", str(file)]
+        with subprocess.Popen(
+            command,
+            env=route_env,
+            stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            try:
+                line = proc.stderr.readline()
+                assert line.startswith("socks-route listening on "), line + proc.stderr.read()
+                proxy = ("127.0.0.1", int(line.strip().rsplit(":", 1)[1]))
+                checks(proxy, v6, v4)
+                if args.bench:
+                    bench(proxy, v6.server_address)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+        v6.shutdown()
+        v4.shutdown()
+
+
+if __name__ == "__main__":
+    main()

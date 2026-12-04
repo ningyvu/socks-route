@@ -1,0 +1,17 @@
+listen = "127.0.0.1:10808"
+first_timeout_ms = 800
+final_timeout_ms = 4000
+client_timeout_ms = 3000
+route_ttl_secs = 600
+max_connections = 4096
+workers = 2
+
+[v6]
+address = "192.0.2.10:1080"
+# username = "replace-me"
+# password = "replace-me"
+
+[v4]
+address = "198.51.100.20:1080"
+# username = "replace-me"
+# password = "replace-me"

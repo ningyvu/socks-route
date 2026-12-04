@@ -1,0 +1,18 @@
+[Unit]
+Description=Local SOCKS5 route selector
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/socks-route 192.0.2.10:1080 198.51.100.20:1080 127.0.0.1:10808
+EnvironmentFile=-/etc/socks-route.env
+Restart=on-failure
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+LimitNOFILE=16384
+
+[Install]
+WantedBy=multi-user.target

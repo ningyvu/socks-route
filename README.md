@@ -49,12 +49,12 @@ Compose 用 Linux host 网络，所以宿主机上的 Xray 能访问 `127.0.0.1:
 
 ```bash
 # 首次发布成功后才可拉取对应版本
-docker pull ghcr.io/ningyvu/socks-route:v0.2.0
+docker pull ghcr.io/ningyvu/socks-route:v0.2.1
 docker run -d --init --name socks-route --restart unless-stopped --network host \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
   --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
-  ghcr.io/ningyvu/socks-route:v0.2.0
+  ghcr.io/ningyvu/socks-route:v0.2.1
 ```
 
 ## 接到 3x-ui

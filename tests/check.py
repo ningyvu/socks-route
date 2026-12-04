@@ -140,6 +140,12 @@ def checks(proxy, v6, v4):
         s, rep = request(proxy, name=name, cmd=cmd)
         with s:
             assert rep == code
+    since = (len(v6.calls), len(v4.calls))
+    for cmd in (2, 3):
+        s, rep = request(proxy, name=b"not-supported.test", cmd=cmd)
+        with s:
+            assert rep == 7 and s.recv(1) == b""
+    assert since == (len(v6.calls), len(v4.calls))
     v4.reject_v4 = False
     probe(proxy, b"v6", name=b"a" * 255)
     data = bytes(range(256)) * 4096
@@ -208,23 +214,25 @@ def main():
             )
             route_env["V4_USER"] = "ignored-in-file-mode"
             command = [args.binary, "--config", str(file)]
-        with subprocess.Popen(
-            command,
-            env=route_env,
-            stderr=subprocess.PIPE, text=True,
-        ) as proc:
-            try:
-                line = proc.stderr.readline()
-                assert line.startswith("socks-route listening on "), line + proc.stderr.read()
-                proxy = ("127.0.0.1", int(line.strip().rsplit(":", 1)[1]))
-                checks(proxy, v6, v4)
-                if args.bench:
-                    bench(proxy, v6.server_address)
-            finally:
-                proc.terminate()
-                proc.wait(timeout=5)
-        v6.shutdown()
-        v4.shutdown()
+        try:
+            with subprocess.Popen(
+                command,
+                env=route_env,
+                stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    line = proc.stderr.readline()
+                    assert line.startswith("socks-route listening on "), line + proc.stderr.read()
+                    proxy = ("127.0.0.1", int(line.strip().rsplit(":", 1)[1]))
+                    checks(proxy, v6, v4)
+                    if args.bench:
+                        bench(proxy, v6.server_address)
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+        finally:
+            v6.shutdown()
+            v4.shutdown()
 
 
 if __name__ == "__main__":

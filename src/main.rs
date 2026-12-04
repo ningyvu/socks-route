@@ -166,7 +166,8 @@ async fn read_addr(s: &mut TcpStream, buf: &mut [u8; 262]) -> io::Result<usize> 
 }
 
 async fn send_failure(s: &mut TcpStream, rep: u8) -> io::Result<()> {
-    s.write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0]).await
+    s.write_all(&[5, rep, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    s.shutdown().await
 }
 
 async fn client_request(s: &mut TcpStream, req: &mut [u8; 262]) -> io::Result<usize> {
@@ -187,15 +188,18 @@ async fn client_request(s: &mut TcpStream, req: &mut [u8; 262]) -> io::Result<us
     if req[0] != 5 || req[2] != 0 {
         return Err(invalid());
     }
-    if req[1] != 1 {
-        send_failure(s, 7).await?;
-        return Err(invalid());
-    }
     if !matches!(req[3], 1 | 3 | 4) {
         send_failure(s, 8).await?;
         return Err(invalid());
     }
-    read_addr(s, req).await
+    // Drain the complete request before refusing an unsupported command.
+    // Closing with unread input can reset the connection before the reply is read.
+    let len = read_addr(s, req).await?;
+    if req[1] != 1 {
+        send_failure(s, 7).await?;
+        return Err(invalid());
+    }
+    Ok(len)
 }
 
 struct Connected {

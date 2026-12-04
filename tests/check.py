@@ -60,6 +60,20 @@ class Handler(socketserver.BaseRequestHandler):
             ):
                 time.sleep(0.8)
                 return
+            if addr == b"silent-cut.test" and server.name == b"v6":
+                s.sendall(OK)
+                s.shutdown(socket.SHUT_WR)
+                server.sent_silent_close.set()
+                return
+            if addr == b"learn.test" and port == b"\x01\xbb":
+                if server.name == b"v6":
+                    s.sendall(OK)
+                    server.learned_payloads.append(read(s, len(b"first-attempt")))
+                    s.shutdown(socket.SHUT_WR)
+                    return
+                # v4 is slow enough that an optimistic v6 reply would win a
+                # normal 250 ms race. A learned fallback must give v4 its try.
+                time.sleep(0.4)
             if addr == b"race-v4.test" and server.name == b"v6":
                 time.sleep(0.4)
             if addr == b"race-v6.test":
@@ -131,6 +145,8 @@ class Upstream(socketserver.ThreadingTCPServer):
         self.calls, self.reject_v4 = [], False
         self.close_flip, self.early_payload = False, []
         self.loser_data = {}
+        self.learned_payloads = []
+        self.sent_silent_close = threading.Event()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
@@ -267,6 +283,47 @@ def check_race(proxy, v6, v4):
           "losing sockets close before client data, cached winner stays first", flush=True)
 
 
+def check_feedback(proxy, v6, v4):
+    name = b"learn.test"
+    s, rep = request(proxy, name=name)
+    with s:
+        assert rep == 0  # The v6 mock gives optimistic SOCKS success.
+        s.sendall(b"first-attempt")
+        assert s.recv(1) == b""
+    assert v6.learned_payloads == [b"first-attempt"]
+    assert not any(target == name for _, target, _ in v4.calls), "the original request was retried"
+
+    s, rep = request(proxy, name=name)
+    with s:
+        assert rep == 0 and read(s, 2) == b"v4"
+        s.sendall(b"second-attempt")
+        assert read(s, 14) == b"second-attempt"
+    assert sum(target == name for _, target, _ in v6.calls) == 1, "v6 was retried on the next connection"
+    probe(proxy, b"v4", name=name)
+    probe(proxy, b"v6", name=name, port=8443)
+
+    # When the v6 leg closes before any payload is written, the original
+    # SOCKS client socket survives and the same client sends the payload once.
+    s, rep = request(proxy, name=b"silent-cut.test")
+    with s:
+        assert rep == 0
+        assert v6.sent_silent_close.wait(1)
+        assert read(s, 2) == b"v4"
+        s.sendall(b"same-client")
+        assert read(s, 11) == b"same-client"
+    assert sum(target == b"silent-cut.test" for _, target, _ in v4.calls) == 1
+
+    # EOF after a response is normal and must not penalize v6.
+    s, rep = request(proxy, name=b"normal-close.test")
+    with s:
+        assert rep == 0 and read(s, 2) == b"v6"
+        s.shutdown(socket.SHUT_WR)
+        assert read(s, 3) == b"EOF" and s.recv(1) == b""
+    probe(proxy, b"v6", name=b"normal-close.test")
+    print("PASS: post-ACK early failure without replay, next connection goes v4, "
+          "safe same-connection fallback, port isolation, no penalty after a real response", flush=True)
+
+
 def bench(proxy, direct):
     times = [[], []]
     pairs = [(direct, b"v6"), (proxy, b"v6")]
@@ -299,11 +356,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--learn", action="store_true", help="exercise late failure and next-connection fallback")
     parser.add_argument("--race", action="store_true", help="exercise staggered route racing")
     parser.add_argument("--early-close", action="store_true", help="exercise optional Xray early-close handling")
     parser.add_argument("--dns", action="store_true", help="use localhost as an upstream hostname")
     parser.add_argument("--config", action="store_true", help="start using a generated TOML file")
     args = parser.parse_args()
+    if args.learn and args.early_close:
+        parser.error("--learn tests post-ACK failure with the grace window disabled")
     bind = "127.0.0.1"
     if args.dns:
         local_ips = [result[4][0] for result in socket.getaddrinfo("localhost", 0, type=socket.SOCK_STREAM)]
@@ -359,6 +419,8 @@ def main():
                         check_early_close(proxy, v6, v4, args.race)
                     if args.race:
                         check_race(proxy, v6, v4)
+                    if args.learn:
+                        check_feedback(proxy, v6, v4)
                     if args.bench:
                         bench(proxy, v6.server_address[:2])
                 finally:

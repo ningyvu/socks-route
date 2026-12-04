@@ -48,6 +48,8 @@ jobs:
           SH
           chmod +x "$RUNNER_TEMP/socks-route-docker"
           python3 tests/check.py "$RUNNER_TEMP/socks-route-docker" --config --dns --early-close --race
+          python3 tests/check.py "$RUNNER_TEMP/socks-route-docker" --config --dns --race --learn
+          python3 tests/feedback_curl.py "$RUNNER_TEMP/socks-route-docker"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

@@ -7,11 +7,13 @@ use std::{
     hash::{BuildHasher, Hash, Hasher},
     io,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{self as aio, AsyncReadExt, AsyncWriteExt},
+    io::{self as aio, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{lookup_host, TcpListener, TcpStream},
     sync::{oneshot, Semaphore},
     task::JoinSet,
@@ -22,11 +24,21 @@ const V6: usize = 0;
 const V4: usize = 1;
 const SHARDS: usize = 64;
 const SLOTS: usize = 256;
+const EARLY_FAILURE_WINDOW: Duration = Duration::from_secs(5);
+const RETRY_V4_TTL: Duration = Duration::from_secs(30);
 
 struct Entry {
     key: Box<[u8]>,
     route: usize,
     expiry: Instant,
+    provenance: Provenance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provenance {
+    Response,
+    EarlyV6Failure,
+    RecoveredV4,
 }
 
 // Fixed size, single-slot lookup. Collisions only cause misses, never a wrong hit.
@@ -51,7 +63,7 @@ impl Cache {
         let i = h.finish() as usize;
         (i % SHARDS, (i / SHARDS) % SLOTS)
     }
-    fn get(&self, key: &[u8]) -> Option<usize> {
+    fn get(&self, key: &[u8]) -> Option<(usize, bool)> {
         if self.ttl.is_zero() {
             return None;
         }
@@ -60,7 +72,7 @@ impl Cache {
         guard[slot]
             .as_ref()
             .filter(|e| e.key.as_ref() == key && Instant::now() < e.expiry)
-            .map(|e| e.route)
+            .map(|e| (e.route, e.provenance != Provenance::Response))
     }
     fn put(&self, key: &[u8], route: usize) {
         if self.ttl.is_zero() {
@@ -69,15 +81,45 @@ impl Cache {
         let (shard, slot) = self.index(key);
         let mut guard = self.shards[shard].lock().unwrap();
         let now = Instant::now();
+        let mut provenance = Provenance::Response;
         if let Some(e) = &guard[slot] {
             if e.route == route && e.key.as_ref() == key && now < e.expiry {
-                return;
+                if e.provenance != Provenance::EarlyV6Failure {
+                    return;
+                }
+                provenance = Provenance::RecoveredV4;
             }
         }
         guard[slot] = Some(Entry {
             key: key.into(),
             route,
             expiry: now + self.ttl,
+            provenance,
+        });
+    }
+
+    fn note_v6_failure(&self, key: &[u8]) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let (shard, slot) = self.index(key);
+        let mut guard = self.shards[shard].lock().unwrap();
+        let now = Instant::now();
+        if let Some(e) = &mut guard[slot] {
+            if e.route == V4 && e.key.as_ref() == key && now < e.expiry {
+                // Preserve any existing deadline. A confirmed v4 route
+                // should not be preempted by another optimistic v6 reply.
+                if e.provenance == Provenance::Response {
+                    e.provenance = Provenance::RecoveredV4;
+                }
+                return;
+            }
+        }
+        guard[slot] = Some(Entry {
+            key: key.into(),
+            route: V4,
+            expiry: now + self.ttl.min(RETRY_V4_TTL),
+            provenance: Provenance::EarlyV6Failure,
         });
     }
 }
@@ -459,7 +501,6 @@ async fn dial(up: &Upstream, req: &[u8]) -> Result<Connected, AttemptError> {
 struct ReadyRoute {
     index: usize,
     connected: Connected,
-    cacheable: bool,
 }
 
 async fn try_route(
@@ -474,21 +515,16 @@ async fn try_route(
         .map_err(|_| AttemptError::Io)??;
     // A quiet socket cannot prove reachability, but it may be a valid
     // client-first protocol. Let it compete only after the opt-in window.
-    let cacheable = if up.connect_grace.is_zero() {
-        true
-    } else {
+    if !up.connect_grace.is_zero() {
         let mut byte = [0; 1];
-        match timeout(up.connect_grace, connected.socket.peek(&mut byte)).await {
-            Ok(Ok(0) | Err(_)) => return Err(AttemptError::Io),
-            Ok(Ok(_)) => true,
-            Err(_) => false,
+        if matches!(
+            timeout(up.connect_grace, connected.socket.peek(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        ) {
+            return Err(AttemptError::Io);
         }
-    };
-    Ok(ReadyRoute {
-        index,
-        connected,
-        cacheable,
-    })
+    }
+    Ok(ReadyRoute { index, connected })
 }
 
 fn reject_code(err: AttemptError) -> Option<u8> {
@@ -508,6 +544,7 @@ async fn select_route(
     cfg: &Config,
     first: usize,
     has_backup: bool,
+    retry_v4: bool,
     req: &[u8],
 ) -> Result<ReadyRoute, u8> {
     if !has_backup {
@@ -516,9 +553,14 @@ async fn select_route(
             .map_err(|err| reject_code(err).unwrap_or(1));
     }
 
-    let preferred = try_route(cfg, first, cfg.primary, req);
+    let preferred = try_route(
+        cfg,
+        first,
+        if retry_v4 { cfg.backup } else { cfg.primary },
+        req,
+    );
     tokio::pin!(preferred);
-    let initial = if cfg.fallback_delay.is_zero() {
+    let initial = if retry_v4 || cfg.fallback_delay.is_zero() {
         Ok(preferred.as_mut().await)
     } else {
         timeout(cfg.fallback_delay, preferred.as_mut()).await
@@ -566,6 +608,131 @@ fn parse_forced_v4(names: Vec<String>) -> Result<HashSet<Box<[u8]>>, AnyError> {
         .collect()
 }
 
+// Observe only the beginning of the selected stream. This never restarts the
+// stream or writes any client payload a second time.
+struct RouteFeedback<'a> {
+    socket: &'a mut TcpStream,
+    watch: Option<(&'a Cache, &'a [u8])>,
+    route: usize,
+    started: Instant,
+    sent_payload: bool,
+    client_shutdown: bool,
+}
+
+impl RouteFeedback<'_> {
+    fn failed(&mut self) {
+        if let Some((cache, key)) = self.watch.take() {
+            if self.route == V6
+                && self.started.elapsed() <= EARLY_FAILURE_WINDOW
+                && (!self.client_shutdown || self.sent_payload)
+            {
+                cache.note_v6_failure(key);
+            }
+        }
+    }
+}
+
+impl AsyncRead for RouteFeedback<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let can_read = buf.remaining() != 0;
+        let poll = Pin::new(&mut *self.socket).poll_read(cx, buf);
+        if self.watch.is_some() {
+            match &poll {
+                Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                    if let Some((cache, key)) = self.watch.take() {
+                        cache.put(key, self.route);
+                    }
+                }
+                Poll::Ready(Ok(())) if can_read => self.failed(),
+                Poll::Ready(Err(_)) => self.failed(),
+                _ => {}
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for RouteFeedback<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut *self.socket).poll_write(cx, buf);
+        if self.watch.is_some() {
+            match &poll {
+                Poll::Ready(Ok(n)) if *n != 0 => self.sent_payload = true,
+                Poll::Ready(Err(_)) => self.failed(),
+                _ => {}
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.client_shutdown = true;
+        Pin::new(&mut *self.socket).poll_shutdown(cx)
+    }
+}
+
+enum FirstExchange {
+    Keep { read: usize, sent: usize },
+    Retry { read: usize },
+}
+
+// Wait for whichever peer becomes readable. Before a client write has
+// succeeded, a failed v6 leg can be replaced without losing or replaying data.
+async fn first_exchange(
+    client: &mut TcpStream,
+    upstream: &TcpStream,
+    held: &mut [u8],
+) -> io::Result<FirstExchange> {
+    let mut remote_byte = [0; 1];
+    let read = tokio::select! {
+        biased;
+        remote = upstream.peek(&mut remote_byte) => {
+            return Ok(match remote {
+                Ok(0) | Err(_) => FirstExchange::Retry { read: 0 },
+                Ok(_) => FirstExchange::Keep { read: 0, sent: 0 },
+            });
+        }
+        client = client.read(held) => client?,
+    };
+    if read == 0 {
+        return Ok(FirstExchange::Keep { read: 0, sent: 0 });
+    }
+    // Both operations are cancellation safe. If the write returns a
+    // positive byte count, those bytes irrevocably belong to this connection.
+    tokio::select! {
+        biased;
+        remote = upstream.peek(&mut remote_byte) => Ok(match remote {
+            Ok(0) | Err(_) => FirstExchange::Retry { read },
+            Ok(_) => FirstExchange::Keep { read, sent: 0 },
+        }),
+        written = async {
+            loop {
+                upstream.writable().await?;
+                match upstream.try_write(&held[..read]) {
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => break result,
+                }
+            }
+        } => Ok(match written {
+            Ok(0) | Err(_) => FirstExchange::Retry { read },
+            Ok(sent) => FirstExchange::Keep { read, sent },
+        }),
+    }
+}
+
 async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
     client.set_nodelay(true)?;
     let mut req = [0; 262];
@@ -595,26 +762,69 @@ async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
     } else {
         None
     };
-    let first = cached.unwrap_or(if req[3] == 1 || forced_v4 { V4 } else { V6 });
+    let (first, retry_v4) =
+        cached.unwrap_or((if req[3] == 1 || forced_v4 { V4 } else { V6 }, false));
     // IP literals have a fixed family. A forced-v4 domain only tries that exit.
     let two_routes = hostname && !forced_v4;
-    let picked = match select_route(cfg, first, two_routes, &req[..len]).await {
+    let picked = match select_route(cfg, first, two_routes, retry_v4, &req[..len]).await {
         Ok(route) => route,
         Err(rep) => return timeout(cfg.client_timeout, send_failure(&mut client, rep)).await?,
     };
-    if two_routes && picked.cacheable && cached != Some(picked.index) {
-        cfg.cache.put(key, picked.index);
-    }
     let mut remote = picked.connected;
     timeout(
         cfg.client_timeout,
         client.write_all(&remote.reply[..remote.reply_len]),
     )
     .await??;
-    // No per-packet DNS, route lookup, locking, logging, or task spawning.
-    // This preserves TCP half-closes and delivers backpressure in both directions.
-    aio::copy_bidirectional_with_sizes(&mut client, &mut remote.socket, 32 * 1024, 32 * 1024)
-        .await?;
+    let started = Instant::now();
+    let mut route = picked.index;
+    // Only the eligible v6 leg participates in the first-exchange check.
+    let mut held = Vec::new();
+    let (read, sent) = if two_routes && route == V6 && !retry_v4 {
+        held.resize(4096, 0);
+        match first_exchange(&mut client, &remote.socket, &mut held).await? {
+            FirstExchange::Keep { read, sent } => (read, sent),
+            FirstExchange::Retry { read } => {
+                cfg.cache.note_v6_failure(key);
+                drop(remote);
+                remote = try_route(cfg, V4, cfg.backup, &req[..len])
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::ConnectionAborted, "both upstreams failed")
+                    })?
+                    .connected;
+                route = V4;
+                (read, 0)
+            }
+        }
+    } else {
+        (0, 0)
+    };
+    // Route feedback runs at most once. The forwarding loop does not wait for
+    // traffic, spawn extra tasks, or repeatedly access the route cache.
+    if two_routes && !cfg.cache.ttl.is_zero() {
+        let mut observed = RouteFeedback {
+            socket: &mut remote.socket,
+            watch: Some((&cfg.cache, key)),
+            route,
+            started,
+            sent_payload: sent != 0,
+            client_shutdown: false,
+        };
+        if sent < read {
+            observed.write_all(&held[sent..read]).await?;
+        }
+        drop(held);
+        aio::copy_bidirectional_with_sizes(&mut client, &mut observed, 32 * 1024, 32 * 1024)
+            .await?;
+    } else {
+        if sent < read {
+            remote.socket.write_all(&held[sent..read]).await?;
+        }
+        drop(held);
+        aio::copy_bidirectional_with_sizes(&mut client, &mut remote.socket, 32 * 1024, 32 * 1024)
+            .await?;
+    }
     Ok(())
 }
 

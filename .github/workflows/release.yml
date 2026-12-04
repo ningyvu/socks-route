@@ -47,6 +47,7 @@ jobs:
           exe="./target/$TARGET/release/socks-route"
           if [[ "$TARGET" == *windows* ]]; then exe="$exe.exe"; fi
           python tests/check.py "$exe" --config --dns --early-close --race
+          python tests/check.py "$exe" --config --dns --race --learn
       - name: Package
         shell: bash
         run: python scripts/package.py "${{ matrix.target }}" "${GITHUB_REF_NAME//\//-}"

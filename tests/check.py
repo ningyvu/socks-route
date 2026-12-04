@@ -60,6 +60,27 @@ class Handler(socketserver.BaseRequestHandler):
             ):
                 time.sleep(0.8)
                 return
+            if addr == b"race-v4.test" and server.name == b"v6":
+                time.sleep(0.4)
+            if addr == b"race-v6.test":
+                time.sleep(0.4 if server.name == b"v6" else 0.55)
+            if (addr == b"race-v4.test" and server.name == b"v6") or (
+                addr == b"race-v6.test" and server.name == b"v4"
+            ):
+                # The losing socket must close without client payload.
+                try:
+                    s.sendall(OK)
+                    s.sendall(server.name)
+                    s.settimeout(1)
+                    server.loser_data[addr] = s.recv(65536)
+                except (BrokenPipeError, ConnectionResetError):
+                    server.loser_data[addr] = b""
+                return
+            if addr == b"alternate-reject.test":
+                if server.name == b"v4":
+                    s.sendall(b"\x05\x04" + OK[2:])
+                    return
+                time.sleep(0.4)
             if addr.lower() == b"reject.test" or (
                 server.name == b"v4" and addr.lower() == b"timeout.test" and server.reject_v4
             ):
@@ -107,6 +128,7 @@ class Upstream(socketserver.ThreadingTCPServer):
         self.name, self.auth = name, auth
         self.calls, self.reject_v4 = [], False
         self.close_flip, self.early_payload = False, []
+        self.loser_data = {}
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
@@ -140,7 +162,7 @@ def probe(addr, expected, **kw):
         assert actual == expected, f"route {actual!r}, expected {expected!r} for {kw}"
 
 
-def checks(proxy, v6, v4):
+def checks(proxy, v6, v4, ttl):
     probe(proxy, b"v6", name=b"healthy.test")
     assert v6.calls[-1] == (3, b"healthy.test", 443)
     assert not v4.calls
@@ -153,7 +175,7 @@ def checks(proxy, v6, v4):
     probe(proxy, b"v6", name=b"port.test", port=443)
     probe(proxy, b"v6", name=socket.inet_pton(socket.AF_INET6, "2001:db8::1"), atyp=4)
     probe(proxy, b"v4", name=socket.inet_aton("192.0.2.1"), atyp=1)
-    time.sleep(1.10)
+    time.sleep(ttl + 0.1)
     start = len(v6.calls)
     probe(proxy, b"v4")
     assert len(v6.calls) == start + 1, "expired entry did not retry v6"
@@ -184,7 +206,7 @@ def checks(proxy, v6, v4):
           "IP literals, auth, errors, half-close and concurrent TCP", flush=True)
 
 
-def check_early_close(proxy, v6, v4):
+def check_early_close(proxy, v6, v4, racing):
     s, rep = request(proxy, name=b"optimistic-close.test")
     with s:
         assert rep == 0 and read(s, 2) == b"v4"
@@ -210,13 +232,37 @@ def check_early_close(proxy, v6, v4):
         assert rep == 0
         s.sendall(b"hello")
         assert read(s, 5) == b"HELLO"
-    assert not any(name == b"client-first.test" for _, name, _ in v4.calls)
+    assert any(name == b"client-first.test" for _, name, _ in v4.calls) == racing
     before = len(v6.calls)
     probe(proxy, b"v4", name=b"API4.IPIFY.ORG.")
     assert len(v6.calls) == before, "forced-v4 domain tried v6"
     probe(proxy, b"v6", name=b"other.api4.ipify.org")
     print("PASS: staged SOCKS success then EOF, cached failover, no payload replay, "
           "silent client-first protocol and exact v4 override", flush=True)
+
+
+def check_race(proxy, v6, v4):
+    for name, winner, loser in [(b"race-v4.test", v4, v6), (b"race-v6.test", v6, v4)]:
+        s, rep = request(proxy, name=name)
+        with s:
+            assert rep == 0
+            assert read(s, 2) == winner.name
+            s.sendall(b"winner-data")
+            assert read(s, 11) == b"winner-data"
+        assert any(target == name for _, target, _ in winner.calls)
+        assert any(target == name for _, target, _ in loser.calls)
+        until = time.monotonic() + 1.5
+        while name not in loser.loser_data and time.monotonic() < until:
+            time.sleep(0.01)
+        assert loser.loser_data.get(name) == b"", f"loser still open or received data: {name!r}"
+
+    before = len(v6.calls)
+    probe(proxy, b"v4", name=b"race-v4.test")
+    assert len(v6.calls) == before, "v4 race winner was not reused"
+    probe(proxy, b"v6", name=b"alternate-reject.test")
+    assert any(target == b"alternate-reject.test" for _, target, _ in v4.calls)
+    print("PASS: delayed backup wins when faster, v6 can still win after backup starts, "
+          "losing sockets close before client data, cached winner stays first", flush=True)
 
 
 def bench(proxy, direct):
@@ -251,6 +297,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--bench", action="store_true")
+    parser.add_argument("--race", action="store_true", help="exercise staggered route racing")
     parser.add_argument("--early-close", action="store_true", help="exercise optional Xray early-close handling")
     parser.add_argument("--dns", action="store_true", help="use localhost as an upstream hostname")
     parser.add_argument("--config", action="store_true", help="start using a generated TOML file")
@@ -262,8 +309,12 @@ def main():
         if "127.0.0.1" not in local_ips:
             bind = "::1"
     with tempfile.TemporaryDirectory() as tmp, Upstream(b"v6", bind=bind) as v6, Upstream(b"v4", AUTH, bind=bind) as v4:
+        first_ms = 700 if args.race else 300
+        fallback_ms = 250 if args.race else 0
+        ttl = 3 if args.race else 1
         route_env = {**os.environ, "V4_USER": "tester", "V4_PASS": "secret",
-                     "FIRST_TIMEOUT_MS": "300", "ROUTE_TTL_SECS": "1"}
+                     "FIRST_TIMEOUT_MS": str(first_ms), "FALLBACK_DELAY_MS": str(fallback_ms),
+                     "ROUTE_TTL_SECS": str(ttl)}
         for name in ("V6_USER", "V6_PASS", "V6_CONNECT_GRACE_MS", "V4_CONNECT_GRACE_MS", "FORCE_V4_DOMAINS"):
             route_env.pop(name, None)
         if args.early_close:
@@ -278,7 +329,8 @@ def main():
         if args.config:
             file = Path(tmp) / "settings.toml"
             file.write_text(
-                'listen = "127.0.0.1:0"\nfirst_timeout_ms = 300\nroute_ttl_secs = 1\n'
+                ('listen = "127.0.0.1:0"\n'
+                 f'first_timeout_ms = {first_ms}\nfallback_delay_ms = {fallback_ms}\nroute_ttl_secs = {ttl}\n')
                 + ('force_v4_domains = ["api4.ipify.org"]\n' if args.early_close else '')
                 + f'[v6]\naddress = "{v6_endpoint}"\n'
                 + ('connect_grace_ms = 1450\n' if args.early_close else '')
@@ -300,9 +352,11 @@ def main():
                         print(f"router startup: {line.strip()}", flush=True)
                     assert line, "socks-route exited before opening a listener"
                     proxy = ("127.0.0.1", int(line.strip().rsplit(":", 1)[1]))
-                    checks(proxy, v6, v4)
+                    checks(proxy, v6, v4, ttl)
                     if args.early_close:
-                        check_early_close(proxy, v6, v4)
+                        check_early_close(proxy, v6, v4, args.race)
+                    if args.race:
+                        check_race(proxy, v6, v4)
                     if args.bench:
                         bench(proxy, v6.server_address[:2])
                 finally:

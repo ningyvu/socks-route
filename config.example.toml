@@ -1,5 +1,6 @@
 listen = "127.0.0.1:10808"
 first_timeout_ms = 800
+fallback_delay_ms = 250
 final_timeout_ms = 4000
 client_timeout_ms = 3000
 route_ttl_secs = 600

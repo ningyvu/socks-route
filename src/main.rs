@@ -341,6 +341,7 @@ struct Config {
     routes: [Upstream; 2],
     primary: Duration,
     backup: Duration,
+    fallback_delay: Duration,
     client_timeout: Duration,
     dns_refresh: Duration,
     cache: Cache,
@@ -455,17 +456,98 @@ async fn dial(up: &Upstream, req: &[u8]) -> Result<Connected, AttemptError> {
     })
 }
 
-// Check only for a failure already visible on the SOCKS stream. A quiet
-// socket is common for client-first protocols and does not prove reachability.
-async fn detect_early_close(remote: &Connected, grace: Duration) -> bool {
-    if grace.is_zero() {
-        return false;
+struct ReadyRoute {
+    index: usize,
+    connected: Connected,
+    cacheable: bool,
+}
+
+async fn try_route(
+    cfg: &Config,
+    index: usize,
+    budget: Duration,
+    req: &[u8],
+) -> Result<ReadyRoute, AttemptError> {
+    let up = &cfg.routes[index];
+    let connected = timeout(budget, dial(up, req))
+        .await
+        .map_err(|_| AttemptError::Io)??;
+    // A quiet socket cannot prove reachability, but it may be a valid
+    // client-first protocol. Let it compete only after the opt-in window.
+    let cacheable = if up.connect_grace.is_zero() {
+        true
+    } else {
+        let mut byte = [0; 1];
+        match timeout(up.connect_grace, connected.socket.peek(&mut byte)).await {
+            Ok(Ok(0) | Err(_)) => return Err(AttemptError::Io),
+            Ok(Ok(_)) => true,
+            Err(_) => false,
+        }
+    };
+    Ok(ReadyRoute {
+        index,
+        connected,
+        cacheable,
+    })
+}
+
+fn reject_code(err: AttemptError) -> Option<u8> {
+    match err {
+        AttemptError::Rejected(code) => Some(code),
+        AttemptError::Io => None,
     }
-    let mut byte = [0; 1];
-    matches!(
-        timeout(grace, remote.socket.peek(&mut byte)).await,
-        Ok(Ok(0) | Err(_))
-    )
+}
+
+fn both_failed(first: AttemptError, second: AttemptError) -> u8 {
+    reject_code(second)
+        .or_else(|| reject_code(first))
+        .unwrap_or(1)
+}
+
+async fn select_route(
+    cfg: &Config,
+    first: usize,
+    has_backup: bool,
+    req: &[u8],
+) -> Result<ReadyRoute, u8> {
+    if !has_backup {
+        return try_route(cfg, first, cfg.backup, req)
+            .await
+            .map_err(|err| reject_code(err).unwrap_or(1));
+    }
+
+    let preferred = try_route(cfg, first, cfg.primary, req);
+    tokio::pin!(preferred);
+    let initial = if cfg.fallback_delay.is_zero() {
+        Ok(preferred.as_mut().await)
+    } else {
+        timeout(cfg.fallback_delay, preferred.as_mut()).await
+    };
+    match initial {
+        Ok(Ok(route)) => return Ok(route),
+        Ok(Err(error)) => {
+            return try_route(cfg, first ^ 1, cfg.backup, req)
+                .await
+                .map_err(|backup| both_failed(error, backup))
+        }
+        Err(_) => {}
+    }
+
+    // Race handshakes, not client traffic. Dropping either future closes
+    // its connection. A failure does not cancel the other route.
+    let alternate = try_route(cfg, first ^ 1, cfg.backup, req);
+    tokio::pin!(alternate);
+    tokio::select! {
+        biased;
+        result = &mut preferred => match result {
+            Ok(route) => Ok(route),
+            Err(error) => alternate.await.map_err(|backup| both_failed(error, backup)),
+        },
+        result = &mut alternate => match result {
+            Ok(route) => Ok(route),
+            Err(error) => preferred.await.map_err(|primary| both_failed(primary, error)),
+        },
+    }
 }
 
 fn parse_forced_v4(names: Vec<String>) -> Result<HashSet<Box<[u8]>>, AnyError> {
@@ -515,34 +597,15 @@ async fn handle(mut client: TcpStream, cfg: &Config) -> io::Result<()> {
     };
     let first = cached.unwrap_or(if req[3] == 1 || forced_v4 { V4 } else { V6 });
     // IP literals have a fixed family. A forced-v4 domain only tries that exit.
-    let tries = if hostname && !forced_v4 { 2 } else { 1 };
-    let mut connected = None;
-    let mut rep = 1;
-    for i in 0..tries {
-        let route = first ^ i;
-        let budget = if i + 1 == tries {
-            cfg.backup
-        } else {
-            cfg.primary
-        };
-        match timeout(budget, dial(&cfg.routes[route], &req[..len])).await {
-            Ok(Ok(conn)) => {
-                if detect_early_close(&conn, cfg.routes[route].connect_grace).await {
-                    continue;
-                }
-                if hostname && !forced_v4 && cached != Some(route) {
-                    cfg.cache.put(key, route);
-                }
-                connected = Some(conn);
-                break;
-            }
-            Ok(Err(AttemptError::Rejected(code))) => rep = code,
-            Ok(Err(AttemptError::Io)) | Err(_) => {}
-        }
-    }
-    let Some(mut remote) = connected else {
-        return timeout(cfg.client_timeout, send_failure(&mut client, rep)).await?;
+    let two_routes = hostname && !forced_v4;
+    let picked = match select_route(cfg, first, two_routes, &req[..len]).await {
+        Ok(route) => route,
+        Err(rep) => return timeout(cfg.client_timeout, send_failure(&mut client, rep)).await?,
     };
+    if two_routes && picked.cacheable && cached != Some(picked.index) {
+        cfg.cache.put(key, picked.index);
+    }
+    let mut remote = picked.connected;
     timeout(
         cfg.client_timeout,
         client.write_all(&remote.reply[..remote.reply_len]),
@@ -637,6 +700,7 @@ struct FileConfig {
     listen: Option<SocketAddr>,
     first_timeout_ms: Option<u64>,
     final_timeout_ms: Option<u64>,
+    fallback_delay_ms: Option<u64>,
     client_timeout_ms: Option<u64>,
     route_ttl_secs: Option<u64>,
     upstream_dns_refresh_secs: Option<u64>,
@@ -706,6 +770,12 @@ fn from_file(path: &str) -> Result<(Config, usize, usize), AnyError> {
             60_000,
             "final_timeout_ms",
         )?),
+        fallback_delay: Duration::from_millis(check(
+            raw.fallback_delay_ms.unwrap_or(250),
+            0,
+            60_000,
+            "fallback_delay_ms",
+        )?),
         client_timeout: Duration::from_millis(check(
             raw.client_timeout_ms.unwrap_or(3000),
             1,
@@ -757,6 +827,7 @@ fn from_cli(args: &[String]) -> Result<(Config, usize, usize), AnyError> {
         })?,
         primary: Duration::from_millis(value("FIRST_TIMEOUT_MS", 800, 1, 60_000)?),
         backup: Duration::from_millis(value("FINAL_TIMEOUT_MS", 4000, 1, 60_000)?),
+        fallback_delay: Duration::from_millis(value("FALLBACK_DELAY_MS", 250, 0, 60_000)?),
         client_timeout: Duration::from_millis(value("CLIENT_TIMEOUT_MS", 3000, 1, 60_000)?),
         dns_refresh: Duration::from_secs(value("UPSTREAM_DNS_REFRESH_SECS", 60, 1, 86_400)?),
         cache: Cache::new(Duration::from_secs(value(

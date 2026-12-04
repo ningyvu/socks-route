@@ -26,7 +26,7 @@ docker run -d --init --name socks-route --restart unless-stopped --network host 
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --user "$(id -u):$(id -g)" --ulimit nofile=16384:16384 \
   --mount "type=bind,source=$PWD/config.toml,target=/etc/socks-route/config.toml,readonly" \
-  ghcr.io/ningyvu/socks-route:v0.3.2
+  ghcr.io/ningyvu/socks-route:v0.4.0
 
 docker logs socks-route
 curl --proxy socks5h://127.0.0.1:10808 https://example.com/
@@ -101,8 +101,8 @@ address = "198.51.100.20:1080"
 
 ## 实际如何选路
 
-- **域名首次访问**先送给 v6 优选落地，原始域名原样传递。若 SOCKS5 CONNECT 被拒绝、连接断开或首路预算耗尽，则改试 v4。中转机不查询目标的 A 或 AAAA 记录。
-- **域名再次访问**按「域名 + 目标端口」读取上次的成功路线。比如 `example.com:443` 走 v4 成功，下一次直接走 v4。若缓存路线失败，会立即或在超时后试另一条，成功后换缓存。默认 10 分钟后重新按 v6 优先尝试，命中不续期。缓存只存在内存中，容量固定为 16,384 项，哈希冲突会覆盖同槽旧项。
+- **域名首次访问**先试 v6，原始域名原样传给落地。默认 250 ms 内没得到可用结果，就并行启动 v4，v6 仍可胜出。若 v6 先明确失败，则立即启动 v4。先就绪的路线胜出，另一条连接会关闭，客户端数据只发给胜出路线。中转机不查询目标的 A 或 AAAA 记录。
+- **域名再次访问**按「域名 + 目标端口」读取上次的成功路线。比如 `example.com:443` 走 v4 成功，下一次直接走 v4。若缓存路线失败，会立即试另一条；若久未就绪，则按相同延迟启动备路。首路很快就绪时不会拨备路。默认 10 分钟后重新按 v6 优先尝试，命中不续期。缓存只存在内存中，容量固定为 16,384 项，哈希冲突会覆盖同槽旧项。
 - **明确的 IP**按地址族走对应落地。程序不会用一个 IPv4 地址推测另一条 IPv6 地址，反之亦然。
 - **“走了 v6 落地”不等于“目标连接是 IPv6”**。程序能选择落地，目标域名实际用 IPv4 还是 IPv6，由落地 SOCKS5 的解析和拨号策略决定。如果 v6 落地仍会用它自己的 IPv4 连目标，它报 CONNECT 成功后，中转不会换路。想强制两台落地分别用 IPv6 和 IPv4，需要在落地端配置。
 - 只判断 SOCKS5 CONNECT 是否成功，不探测 TLS/HTTP、不按吞吐自动择优，已建立连接不迁移。只实现 TCP CONNECT，不实现 UDP ASSOCIATE 和 BIND。
@@ -117,7 +117,7 @@ address = "198.51.100.20:1080"
 connect_grace_ms = 1500
 ```
 
-在收到上游 SOCKS 成功后，中转最多观察这段时间。如果上游先关闭或重置，才切到另一台落地，成功后按域名和端口缓存。若收到实际数据，会立即继续转发，不消耗该数据。若窗口内一直没有数据也没有断开，按原逻辑放行。这个窗口独立于 SOCKS 握手超时，默认 `0`（关闭），允许 `0–10000` 毫秒。命中正常 v4 路线且 v4 未启用此功能时不等待。
+在收到上游 SOCKS 成功后，中转最多观察这段时间。观察期间 v4 可以按 `fallback_delay_ms` 并行建连并先胜出。不等于判定 v6 已失败，只是 v4 先就绪。若 v6 先收到实际数据，它立即就绪，不消耗该数据。若 v6 先关闭或重置，则淘汰这一路。若观察窗口结束时两路仍无其它候选胜出，安静的 v6 连接仍可使用，但不会把它记作已确认成功的新路线。这个窗口独立于 SOCKS 握手超时，默认 `0`（关闭），允许 `0–10000` 毫秒。
 
 Xray 落地的 SOCKS 入站建议关闭嗅探，避免它等客户端的首个数据包才拨号。观察窗口不是连通性证明，断开晚于窗口或必须等应用数据才暴露的错误不会触发本次回退。为避免重复应用请求，程序不会重放任何客户端数据。窗口只影响建连，不能通过增大窗口提高转发吞吐。
 
@@ -134,6 +134,7 @@ force_v4_domains = ["api4.ipify.org"]
 | TOML 键 | 环境变量（命令行模式） | 默认值 | 说明 |
 |---|---|---:|---|
 | `first_timeout_ms` | `FIRST_TIMEOUT_MS` | 800 | 域名首路的完整 SOCKS5 建连预算，含落地 TCP、认证、目标 CONNECT。范围 1–60000 |
+| `fallback_delay_ms` | `FALLBACK_DELAY_MS` | 250 | 首选尚未就绪时，多久后并行启动备路，范围 0–60000。0 表示不并行，首选失败后再启动备路 |
 | `final_timeout_ms` | `FINAL_TIMEOUT_MS` | 4000 | 域名第二路或 IP 字面量唯一路的预算，范围 1–60000 |
 | `client_timeout_ms` | `CLIENT_TIMEOUT_MS` | 3000 | 本地握手预算，范围 1–60000，转发数据不受该超时限制 |
 | `route_ttl_secs` | `ROUTE_TTL_SECS` | 600 | 记住成功路线多久，0 禁用，范围 0–86400 |
@@ -156,7 +157,7 @@ docker compose logs socks-route
 
 ```bash
 cargo build --release --locked
-python3 tests/check.py ./target/release/socks-route --config --dns --early-close --bench
+python3 tests/check.py ./target/release/socks-route --config --dns --early-close --race --bench
 ```
 
 原始压测版本使用 Rust 1.85.1 / Tokio 1.43.1。测试在本机启动两个模拟落地，不访问公网。覆盖原样传域名、IPv6 首路超时、IPv4 认证回退、命中和过期、端口隔离、IPv4/IPv6 字面量、失败码、TCP 半关闭和并发连接。吞吐对照是同一个本地模拟 SOCKS5、TCP 单流、每轮 128 MiB。一次发布版测试中，转发前后建连到首字节 p50 从 0.408 ms 到 0.489 ms，p95 从 0.618 ms 到 0.762 ms。单流吞吐中位数从 23.34 Gbit/s 到 15.48 Gbit/s。它只能说明本机增加一层转发的开销，不代表你 VPS 的实测性能。转发循环没有 DNS、选路、缓存访问或逐包日志。转发缓冲区为每个方向 32 KiB，建立后的 4096 个并发连接若都在转发，用户态转发缓冲区约 256 MiB，另有连接状态与内核缓冲开销。
